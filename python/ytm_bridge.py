@@ -705,6 +705,47 @@ def _classify_stream_error(text):
             return "dead"
     return "transient"
 
+_VERSION_MARKERS = ("live", "remix", "remixed", "cover", "karaoke",
+                    "nightcore", "instrumental", "acoustic", "unplugged",
+                    "demo", "tribute", "parody", "mashup", "reverb")
+
+def _title_words(s):
+    import re
+    s = re.sub(r"\(.*?\)", " ", str(s or "").lower())
+    s = re.sub(r"\[.*?\]", " ", s)
+    s = re.sub(r"[^a-z0-9]", " ", s)
+    return [w for w in s.split() if len(w) > 1]
+
+def _version_markers(s):
+    import re
+    t = " " + re.sub(r"[^a-z0-9]+", " ", str(s or "").lower()) + " "
+    out = set()
+    for w in _VERSION_MARKERS:
+        if (" " + w + " ") in t:
+            out.add(w)
+    if " sped up " in t:
+        out.add("spedup")
+    if " slowed " in t:
+        out.add("slowed")
+    if " a cappella " in t or " acapella " in t:
+        out.add("acapella")
+    return out
+
+def _alternative_title_ok(expected_title, candidate_title):
+    """v2.2.148: mirror of the page's titleMatches + version guard."""
+    if not expected_title:
+        return True
+    cand_markers = _version_markers(candidate_title)
+    exp_markers = _version_markers(expected_title)
+    if not cand_markers.issubset(exp_markers):
+        return False
+    ew = _title_words(expected_title)
+    if not ew:
+        return True
+    vset = set(_title_words(candidate_title))
+    hits = sum(1 for w in ew if w in vset)
+    return hits >= max(1, -(-len(ew) // 2))
+
 def get_playable_stream(title, artist, video_id, cap_kbps=160, max_alternatives=2):
     """Get a playable stream URL, trying alternatives if the primary fails.
     Returns JSON with url and videoId, or error if all fail.
@@ -769,6 +810,14 @@ def get_playable_stream(title, artist, video_id, cap_kbps=160, max_alternatives=
                 continue
             # Skip music videos
             if item.get("videoType", "") == "MUSIC_VIDEO_TYPE_OMV":
+                continue
+            # v2.2.148: version guard — this loop used to adopt the FIRST
+            # playable result with no title check at all, so a live /
+            # remix / cover upload could replace the original track (and
+            # the win is adopted + cached by the callers). A candidate
+            # must match the song's title words and carry no version
+            # marker the original title doesn't carry.
+            if not _alternative_title_ok(title, item.get("title", "")):
                 continue
             # v2.2.98: cap checked BEFORE the try — total extractions stay at
             # 1 primary + max_alternatives. (The old check ran after a try
