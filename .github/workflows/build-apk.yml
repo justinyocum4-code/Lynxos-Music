@@ -4863,13 +4863,69 @@ jobs:
                                          of the playing song) has a NEWER
                                          generation and takes the normal restart
                                          path below, exactly as before. */
+                                      /* v2.2.147: adopt the CURRENT window item too.
+                                         A commanded play whose target is the very
+                                         song already loaded as the player's current
+                                         item (a tap on the playing/paused song in a
+                                         playlist, or a fresh queue start on the same
+                                         song) used to fall through to setMediaItem
+                                         and cold-restart a song whose audio was
+                                         already in the player — the few-second pause
+                                         Justin reported on v2.2.146 ("skip cold idx=2
+                                         index-mismatch preloadedIdx=3 id-mismatch":
+                                         the target matched the CURRENT item, but the
+                                         only adopt path compared it to the PRELOAD).
+                                         Identity is the cached URL for the target's
+                                         effective id, the same proof the orphan
+                                         auto-advance path uses. A pending retry-seek
+                                         excludes it (a retry resumes from a fresh
+                                         item, as in skip-adopt). On any doubt the
+                                         untouched cold path below owns the play. */
+                                      boolean curAdopted = false;
                                       if (!skipAdopted) {
                                           try {
+                                              if (pendingSeekIndex != wantIndex
+                                                      && player.getCurrentMediaItemIndex() == 0
+                                                      && player.getMediaItemCount() >= 1
+                                                      && player.getPlaybackState() != Player.STATE_ENDED
+                                                      && player.getPlaybackState() != Player.STATE_IDLE) {
+                                                  String effId = (rr.resolvedVideoId != null && !rr.resolvedVideoId.isEmpty())
+                                                          ? rr.resolvedVideoId : t.videoId;
+                                                  String cu = (effId != null && !effId.isEmpty()) ? getCachedUrl(effId) : null;
+                                                  curAdopted = cu != null && !cu.isEmpty() && cu.equals(currentMediaUrl());
+                                              }
+                                          } catch (Exception ignored) {}
+                                          if (curAdopted) {
+                                              try { player.seekTo(0, 0); } catch (Exception ignored) {}
+                                              requestAudioFocus();
+                                              try { player.play(); } catch (Exception ignored) {}
+                                              diag("play adopts current idx=" + wantIndex);
+                                          }
+                                      }
+                                      if (!skipAdopted && !curAdopted) {
+                                          try {
+                                              /* v2.2.147: identity, not URL equality —
+                                                 the v2.2.118 lesson. A fresh resolve can
+                                                 mint a different expiring URL for the
+                                                 very song the auto-advance already
+                                                 started, so URL equality alone made
+                                                 this adopt miss and the commanded play
+                                                 cold-restarted a song that was already
+                                                 playing (a pause at every such
+                                                 boundary). The generation + index
+                                                 guards still prove the crossing is
+                                                 THIS track; the id check below is the
+                                                 same identity rule skip-adopt uses. */
+                                              String effId2 = (rr.resolvedVideoId != null && !rr.resolvedVideoId.isEmpty())
+                                                      ? rr.resolvedVideoId : t.videoId;
+                                              boolean idMatch = autoAdvancedIndex >= 0 && autoAdvancedIndex < queue.size()
+                                                      && queue.get(autoAdvancedIndex) != null
+                                                      && effId2 != null && effId2.equals(queue.get(autoAdvancedIndex).videoId);
                                               adoptedStart = wantIndex == autoAdvancedIndex
                                                       && autoAdvancedGen > myGen
                                                       && player.getPlaybackState() != Player.STATE_ENDED
                                                       && player.getPlaybackState() != Player.STATE_IDLE
-                                                      && rr.url.equals(currentMediaUrl());
+                                                      && (rr.url.equals(currentMediaUrl()) || idMatch);
                                           } catch (Exception ignored) {}
                                           if (adoptedStart) {
                                               /* v2.2.99: every track start
@@ -4919,7 +4975,7 @@ jobs:
                                   /* v2.2.101: a started track closes the
                                      boundary story the "track ended" entry
                                      opened. */
-                                  diag("started idx=" + wantIndex + (skipAdopted ? " (skip-adopted)" : (adoptedStart ? " (auto-adopted)" : (adv ? " (advance)" : ""))));
+                                  diag("started idx=" + wantIndex + (skipAdopted ? " (skip-adopted)" : (curAdopted ? " (current-adopted)" : (adoptedStart ? " (auto-adopted)" : (adv ? " (advance)" : "")))));
                                   /* v2.1.7: while this song plays, resolve the
                                      next one in the background so skipping is instant. */
                                   /* v2.2.38: Prefetch next 3 tracks aggressively for instant skipping. */
