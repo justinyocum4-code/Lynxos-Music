@@ -616,7 +616,7 @@
 <!-- v2.2.89: TV-visible toast (say() shows it on TV; phones never see it). -->
 <div id="tvToast" hidden></div>
 <div id="ytplayer" aria-hidden="true"></div>
-<header class="topbar"><button class="iconbtn gold" id="tvMenuBtn" aria-label="Open menu" onclick="openTvMenu()">☰ Menu</button><span class="logo">🎵 Lynxos Music</span><small>v2.2.147</small><button class="iconbtn" id="homeSearchBtn" aria-label="Search music" style="margin-left:auto">🔍</button><button class="iconbtn gold" id="accountBtn" aria-label="Account" onclick="openAccount()"><svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 12c2.7 0 5-2.3 5-5s-2.3-5-5-5-5 2.3-5 5 2.3 5 5 5zm0 2c-3.3 0-10 1.7-10 5v3h20v-3c0-3.3-6.7-5-10-5z"/></svg></button><button class="iconbtn gold" id="topbarSettingsBtn" aria-label="Open settings">⚙️</button></header>
+<header class="topbar"><button class="iconbtn gold" id="tvMenuBtn" aria-label="Open menu" onclick="openTvMenu()">☰ Menu</button><span class="logo">🎵 Lynxos Music</span><small>v2.2.148</small><button class="iconbtn" id="homeSearchBtn" aria-label="Search music" style="margin-left:auto">🔍</button><button class="iconbtn gold" id="accountBtn" aria-label="Account" onclick="openAccount()"><svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 12c2.7 0 5-2.3 5-5s-2.3-5-5-5-5 2.3-5 5 2.3 5 5 5zm0 2c-3.3 0-10 1.7-10 5v3h20v-3c0-3.3-6.7-5-10-5z"/></svg></button><button class="iconbtn gold" id="topbarSettingsBtn" aria-label="Open settings">⚙️</button></header>
 <main>
   <section id="homeView" role="tabpanel" aria-labelledby="tab-home">
     <!-- v2.2.67: YouTube Music-style home - genre chips -->
@@ -817,7 +817,7 @@
     </div>
     <div class="card" id="settingsAboutCard" tabindex="0" aria-label="About">
       <h3>About</h3>
-      <p class="hint">Lynxos Music v2.2.147. Plays through the app's built-in player — strictly music, no interviews or talk videos — and keeps playing with the screen off. Home has your mixes and new releases from your favorite artists, Explore has genre stations, and your Library keeps songs, albums, playlists, and artists separate. Any album page has a Save album button, and every Home row has a See all button for a full vertical list. The YouTube Music button sends a song to your YouTube Music app.</p>
+      <p class="hint">Lynxos Music v2.2.148. Plays through the app's built-in player — strictly music, no interviews or talk videos — and keeps playing with the screen off. Home has your mixes and new releases from your favorite artists, Explore has genre stations, and your Library keeps songs, albums, playlists, and artists separate. Any album page has a Save album button, and every Home row has a See all button for a full vertical list. The YouTube Music button sends a song to your YouTube Music app.</p>
     </div>
   </section>
 </main>
@@ -1634,7 +1634,7 @@ function lmEvictResolveCacheFor(id){
     var doomed = [];
     for(var k = 0; k < localStorage.length; k++){
       var key = localStorage.key(k);
-      if(key && key.indexOf("lm_resolve_") === 0 && localStorage.getItem(key) === id) doomed.push(key);
+      if(key && key.indexOf("lm_resolve2_") === 0 && localStorage.getItem(key) === id) doomed.push(key);
     }
     doomed.forEach(function(key){ localStorage.removeItem(key); });
   } catch(e){}
@@ -3851,7 +3851,29 @@ function titleWords(s){
     .replace(/\(.*?\)/g, " ").replace(/\[.*?\]/g, " ")
     .replace(/[^a-z0-9]/g, " ").split(/\s+/).filter(function(w){ return w.length > 1; });
 }
+/* v2.2.148: version guard — titleWords strips "(Live)" etc. before
+   matching, so a live / remix / cover upload used to pass as the
+   original song and then get cached as the permanent answer (Justin:
+   "some tracks are not playing the original track"). A candidate may
+   only carry version markers the expected title carries itself. */
+function versionMarkers(s){
+  var t = " " + String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, " ") + " ";
+  var m = {};
+  ["live", "remix", "remixed", "cover", "karaoke", "nightcore", "instrumental", "acoustic", "unplugged", "demo", "tribute", "parody", "mashup", "reverb"].forEach(function(w){
+    if(t.indexOf(" " + w + " ") !== -1) m[w] = 1;
+  });
+  if(t.indexOf(" sped up ") !== -1) m.spedup = 1;
+  if(t.indexOf(" slowed ") !== -1) m.slowed = 1;
+  if(t.indexOf(" a cappella ") !== -1 || t.indexOf(" acapella ") !== -1) m.acapella = 1;
+  return m;
+}
+function sameVersion(expected, candidate){
+  var e = versionMarkers(expected), c = versionMarkers(candidate);
+  for(var k in c){ if(!e[k]) return false; }
+  return true;
+}
 function titleMatches(expected, videoTitle){
+  if(!sameVersion(expected, videoTitle)) return false;
   var ew = titleWords(expected);
   if(!ew.length) return true;
   var vset = {};
@@ -3871,7 +3893,7 @@ function resolveTrack(v){
   /* v2.2.7: permanent resolution cache — once a song is found, it's always found.
      Kills the back-and-forth where a song works one day and skips the next. */
   try {
-    var cacheKey = "lm_resolve_" + normTitle(artist + "|" + title);
+    var cacheKey = "lm_resolve2_" + normTitle(artist + "|" + title);
     var cached = localStorage.getItem(cacheKey);
     if(cached && lmDeadIds[cached]){
       /* v2.2.98: this cached id was proven dead this session — forget it
@@ -3920,7 +3942,11 @@ function resolveTrack(v){
          removed. Straight to the lenient last-resort search. */
       return ytSearch(artist + " " + title, true, artist).then(function(videos){
         if(videos && videos.length){
-          takeCands(videos.slice(0, 3));
+          /* v2.2.148: even the last resort prefers version-clean copies;
+             the unfiltered list is only the fallback when nothing clean
+             exists (silence is worse than a version swap). */
+          var clean = videos.filter(function(vd){ return sameVersion(title, vd.title); });
+          takeCands((clean.length ? clean : videos).slice(0, 3));
           return v;
         }
         return v;
@@ -3957,7 +3983,7 @@ window.lmNativeResolved = function(i, videoId){
   if(!v.candidates || !v.candidates.length){ v.candidates = [videoId]; v.candIdx = 0; }
   else if(v.candidates.indexOf(videoId) < 0){ v.candidates.push(videoId); }
   try {
-    var key = "lm_resolve_" + normTitle((v.channel || "") + "|" + (v.title || ""));
+    var key = "lm_resolve2_" + normTitle((v.channel || "") + "|" + (v.title || ""));
     localStorage.setItem(key, videoId);
   } catch(e){}
 };
@@ -5759,7 +5785,7 @@ function fixSongInfo(v){
         /* v2.2.98: also drop the permanent resolve-cache entry filed under
            the OLD title/artist — otherwise the re-resolve below instantly
            returns the same wrong (or dead) id the user is trying to fix. */
-        try { localStorage.removeItem("lm_resolve_" + normTitle(oldArtist + "|" + oldTitle)); } catch(e){}
+        try { localStorage.removeItem("lm_resolve2_" + normTitle(oldArtist + "|" + oldTitle)); } catch(e){}
         /* v2.2.5: mark as user-fixed so auto-correction never overrides it. */
         v._userFixed = true;
         v.resolveQuery = (newArtist ? newArtist + " " : "") + newTitle + " official audio";
@@ -6467,6 +6493,9 @@ function startRadio(artist){
       if(!seenIds[sv.videoId]){ seenIds[sv.videoId] = true; all.push(sv); }
     });
     if(!all.length){ say("Couldn't build a radio station. Try another artist."); return; }
+    /* v2.2.148: artist/song stations get a fresh opening order; genre
+       stations already ordered themselves at build time. */
+    if(!(res.seed && res.seed.genre)) all = freshStationOrder(all, res.seed && res.seed.id);
     playVideo(all[0], all, 0, true);
     state.radio = { seedId: res.seed.id || null, seedIds: res.seed.seedIds || null, seedName: res.seed.name, genre: res.seed.genre || null, active: true, refilling: false, seenIds: seenIds };
     addRecentRadioArtists([res.seed.name]);
@@ -6492,6 +6521,34 @@ function startRadio(artist){
     })();
   }).catch(function(err){ say("Radio failed: " + (err && err.message ? err.message : "unknown error")); });
 }
+/* v2.2.148: fresh start for artist/song stations. These used to play
+   YouTube's radio list in its exact returned order, so the same seed
+   opened with the same tracks every time (Justin: "radio stations are
+   playing the same tracks at the beginning"). Now: live / music-video /
+   non-English versions are filtered out (the artist path never filtered
+   them), the seed song stays first, the rest is shuffled with artists
+   spread out, and songs heard recently sink to the back of the opening
+   stretch — a different opening every start. Genre stations keep their
+   own v2.2.140 ordering and do not come through here. */
+function freshStationOrder(all, seedId){
+  var filtered = (all || []).filter(function(sv){
+    return sv && sv.videoId && !isMusicVideoOnly(sv.title) && !isLiveVersion(sv.title) && !isNonEnglish(sv.title, sv.ownerChannel || sv.channel);
+  });
+  if(!filtered.length) return all || [];
+  var seed = null, rest = [];
+  filtered.forEach(function(sv){
+    if(seedId && sv.videoId === seedId && !seed) seed = sv; else rest.push(sv);
+  });
+  var heard = {};
+  try { getHistory().slice(0, 60).forEach(function(t){ if(t && t.videoId) heard[t.videoId] = 1; }); } catch(e){}
+  var fresh = [], stale = [];
+  rest.forEach(function(sv){ (heard[sv.videoId] ? stale : fresh).push(sv); });
+  shuffleList(fresh);
+  shuffleList(stale);
+  var out = diversifyStart(fresh.concat(stale), 10);
+  if(seed) out.unshift(seed);
+  return out;
+}
 /* Start radio from an already-found video (e.g. top search result) — skips
    the throttled search API call entirely. */
 function startRadioFromVideo(v){
@@ -6504,6 +6561,8 @@ function startRadioFromVideo(v){
       if(!seenIds[sv.videoId]){ seenIds[sv.videoId] = true; all.push(sv); }
     });
     if(!all.length){ say("Couldn't build a radio station. Try another artist."); return; }
+    /* v2.2.148: fresh opening order, same as the other artist stations. */
+    all = freshStationOrder(all, v.videoId);
     playVideo(all[0], all, 0, true);
     state.radio = { seedId: v.videoId, seedIds: null, seedName: name, genre: null, active: true, refilling: false, seenIds: seenIds };
     addRecentRadioArtists([name]);
