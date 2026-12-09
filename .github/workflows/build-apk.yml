@@ -4739,6 +4739,9 @@ jobs:
                                   }
                                   boolean adoptedStart = false;
                                   boolean skipAdopted = false;
+                                  /* v2.2.147: declared with the other adopt flags —
+                                     the "started" diag after the try block reads it. */
+                                  boolean curAdopted = false;
                                   try {
                                       /* v2.2.109: skip adopts preload. If THIS
                                          play's target is the very track sitting
@@ -4881,7 +4884,7 @@ jobs:
                                          excludes it (a retry resumes from a fresh
                                          item, as in skip-adopt). On any doubt the
                                          untouched cold path below owns the play. */
-                                      boolean curAdopted = false;
+                                      curAdopted = false;
                                       if (!skipAdopted) {
                                           try {
                                               if (pendingSeekIndex != wantIndex
