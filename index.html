@@ -616,7 +616,7 @@
 <!-- v2.2.89: TV-visible toast (say() shows it on TV; phones never see it). -->
 <div id="tvToast" hidden></div>
 <div id="ytplayer" aria-hidden="true"></div>
-<header class="topbar"><button class="iconbtn gold" id="tvMenuBtn" aria-label="Open menu" onclick="openTvMenu()">☰ Menu</button><span class="logo">🎵 Lynxos Music</span><small>v2.2.148</small><button class="iconbtn" id="homeSearchBtn" aria-label="Search music" style="margin-left:auto">🔍</button><button class="iconbtn gold" id="accountBtn" aria-label="Account" onclick="openAccount()"><svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 12c2.7 0 5-2.3 5-5s-2.3-5-5-5-5 2.3-5 5 2.3 5 5 5zm0 2c-3.3 0-10 1.7-10 5v3h20v-3c0-3.3-6.7-5-10-5z"/></svg></button><button class="iconbtn gold" id="topbarSettingsBtn" aria-label="Open settings">⚙️</button></header>
+<header class="topbar"><button class="iconbtn gold" id="tvMenuBtn" aria-label="Open menu" onclick="openTvMenu()">☰ Menu</button><span class="logo">🎵 Lynxos Music</span><small>v2.2.149</small><button class="iconbtn" id="homeSearchBtn" aria-label="Search music" style="margin-left:auto">🔍</button><button class="iconbtn gold" id="accountBtn" aria-label="Account" onclick="openAccount()"><svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 12c2.7 0 5-2.3 5-5s-2.3-5-5-5-5 2.3-5 5 2.3 5 5 5zm0 2c-3.3 0-10 1.7-10 5v3h20v-3c0-3.3-6.7-5-10-5z"/></svg></button><button class="iconbtn gold" id="topbarSettingsBtn" aria-label="Open settings">⚙️</button></header>
 <main>
   <section id="homeView" role="tabpanel" aria-labelledby="tab-home">
     <!-- v2.2.67: YouTube Music-style home - genre chips -->
@@ -817,7 +817,7 @@
     </div>
     <div class="card" id="settingsAboutCard" tabindex="0" aria-label="About">
       <h3>About</h3>
-      <p class="hint">Lynxos Music v2.2.148. Plays through the app's built-in player — strictly music, no interviews or talk videos — and keeps playing with the screen off. Home has your mixes and new releases from your favorite artists, Explore has genre stations, and your Library keeps songs, albums, playlists, and artists separate. Any album page has a Save album button, and every Home row has a See all button for a full vertical list. The YouTube Music button sends a song to your YouTube Music app.</p>
+      <p class="hint">Lynxos Music v2.2.149. Plays through the app's built-in player — strictly music, no interviews or talk videos — and keeps playing with the screen off. Home has your mixes and new releases from your favorite artists, Explore has genre stations, and your Library keeps songs, albums, playlists, and artists separate. Any album page has a Save album button, and every Home row has a See all button for a full vertical list. The YouTube Music button sends a song to your YouTube Music app.</p>
     </div>
   </section>
 </main>
@@ -1634,7 +1634,7 @@ function lmEvictResolveCacheFor(id){
     var doomed = [];
     for(var k = 0; k < localStorage.length; k++){
       var key = localStorage.key(k);
-      if(key && key.indexOf("lm_resolve2_") === 0 && localStorage.getItem(key) === id) doomed.push(key);
+      if(key && key.indexOf("lm_resolve3_") === 0 && localStorage.getItem(key) === id) doomed.push(key);
     }
     doomed.forEach(function(key){ localStorage.removeItem(key); });
   } catch(e){}
@@ -3859,9 +3859,10 @@ function titleWords(s){
 function versionMarkers(s){
   var t = " " + String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, " ") + " ";
   var m = {};
-  ["live", "remix", "remixed", "cover", "karaoke", "nightcore", "instrumental", "acoustic", "unplugged", "demo", "tribute", "parody", "mashup", "reverb"].forEach(function(w){
+  ["live", "remix", "remixed", "cover", "karaoke", "nightcore", "instrumental", "acoustic", "unplugged", "demo", "tribute", "parody", "mashup", "reverb", "reimagined", "rerecorded", "redux", "revisited", "stripped", "orchestral", "symphonic", "piano", "version", "edit", "mix"].forEach(function(w){
     if(t.indexOf(" " + w + " ") !== -1) m[w] = 1;
   });
+  if(t.indexOf(" re recorded ") !== -1) m.rerecorded = 1;
   if(t.indexOf(" sped up ") !== -1) m.spedup = 1;
   if(t.indexOf(" slowed ") !== -1) m.slowed = 1;
   if(t.indexOf(" a cappella ") !== -1 || t.indexOf(" acapella ") !== -1) m.acapella = 1;
@@ -3893,7 +3894,7 @@ function resolveTrack(v){
   /* v2.2.7: permanent resolution cache — once a song is found, it's always found.
      Kills the back-and-forth where a song works one day and skips the next. */
   try {
-    var cacheKey = "lm_resolve2_" + normTitle(artist + "|" + title);
+    var cacheKey = "lm_resolve3_" + normTitle(artist + "|" + title);
     var cached = localStorage.getItem(cacheKey);
     if(cached && lmDeadIds[cached]){
       /* v2.2.98: this cached id was proven dead this session — forget it
@@ -3925,6 +3926,19 @@ function resolveTrack(v){
   addQ(title + " lyrics");
   /* v2.1.9: keep 5 candidates — more uploads to try before skipping the song. */
   function takeCands(videos){
+    /* v2.2.149: rank the plain original first — a candidate with no
+       version markers and no bracketed extras beats one carrying them,
+       even when the search ranked the version first (the "Distance"
+       vs "Distance (Reimagined)" case). Stable within equal ranks. */
+    videos = videos.map(function(x, i){ return { x: x, i: i }; }).sort(function(a, b){
+      function pen(t){
+        var mk = versionMarkers(t), n = 0;
+        for(var k in mk) n++;
+        return n * 2 + (/[(\[]/.test(String(t || "")) ? 1 : 0);
+      }
+      var d = pen(a.x.title) - pen(b.x.title);
+      return d !== 0 ? d : a.i - b.i;
+    }).map(function(w){ return w.x; });
     v.candidates = videos.slice(0, 5).map(function(x){ return x.videoId; });
     v.candIdx = 0;
     v.videoId = v.candidates[0];
@@ -3983,7 +3997,7 @@ window.lmNativeResolved = function(i, videoId){
   if(!v.candidates || !v.candidates.length){ v.candidates = [videoId]; v.candIdx = 0; }
   else if(v.candidates.indexOf(videoId) < 0){ v.candidates.push(videoId); }
   try {
-    var key = "lm_resolve2_" + normTitle((v.channel || "") + "|" + (v.title || ""));
+    var key = "lm_resolve3_" + normTitle((v.channel || "") + "|" + (v.title || ""));
     localStorage.setItem(key, videoId);
   } catch(e){}
 };
@@ -5785,7 +5799,7 @@ function fixSongInfo(v){
         /* v2.2.98: also drop the permanent resolve-cache entry filed under
            the OLD title/artist — otherwise the re-resolve below instantly
            returns the same wrong (or dead) id the user is trying to fix. */
-        try { localStorage.removeItem("lm_resolve2_" + normTitle(oldArtist + "|" + oldTitle)); } catch(e){}
+        try { localStorage.removeItem("lm_resolve3_" + normTitle(oldArtist + "|" + oldTitle)); } catch(e){}
         /* v2.2.5: mark as user-fixed so auto-correction never overrides it. */
         v._userFixed = true;
         v.resolveQuery = (newArtist ? newArtist + " " : "") + newTitle + " official audio";
