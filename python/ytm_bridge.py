@@ -707,7 +707,10 @@ def _classify_stream_error(text):
 
 _VERSION_MARKERS = ("live", "remix", "remixed", "cover", "karaoke",
                     "nightcore", "instrumental", "acoustic", "unplugged",
-                    "demo", "tribute", "parody", "mashup", "reverb")
+                    "demo", "tribute", "parody", "mashup", "reverb",
+                    "reimagined", "rerecorded", "redux", "revisited",
+                    "stripped", "orchestral", "symphonic", "piano",
+                    "version", "edit", "mix")
 
 def _title_words(s):
     import re
@@ -723,6 +726,8 @@ def _version_markers(s):
     for w in _VERSION_MARKERS:
         if (" " + w + " ") in t:
             out.add(w)
+    if " re recorded " in t:
+        out.add("rerecorded")
     if " sped up " in t:
         out.add("spedup")
     if " slowed " in t:
