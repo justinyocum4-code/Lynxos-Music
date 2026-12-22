@@ -283,18 +283,129 @@ def get_mood_playlists(params, limit=50):
     except Exception as e:
         return json.dumps({"error": str(e)})
 
-def _get_ytm_authed(provider_token):
-    """Create YTMusic with user's OAuth token for personal library access."""
+# v2.2.150: token state from the most recent authed call. The page
+# drains it through take_token_event() after each import call: a
+# refresh performed here rotates the Supabase session, and the
+# rotated tokens ride back in the event so the page can persist
+# them — a refresh whose result was lost would strand the session.
+# Every transition is also printed (logcat) so it survives in logs.
+_last_token_event = None
+
+def _stash_token_event(ev):
+    global _last_token_event
+    _last_token_event = ev
+    try:
+        print("ytm-auth: " + json.dumps(ev))
+    except Exception:
+        pass
+
+def take_token_event():
+    """Return (and clear) the token event from the last authed call."""
+    global _last_token_event
+    ev = _last_token_event
+    _last_token_event = None
+    return json.dumps(ev or {})
+
+def _parse_token_bundle(token_or_bundle):
+    """The page passes a JSON bundle: {access, refresh, sb_refresh,
+    sb_url, sb_anon, age_s} — the YouTube provider token, the
+    provider refresh token, the Supabase session refresh token,
+    the Supabase endpoint config, and the provider token's age in
+    seconds (-1 = unknown). A bare token string (any older caller)
+    still works and simply has no refresh material."""
+    if isinstance(token_or_bundle, str) and token_or_bundle.startswith("{"):
+        try:
+            b = json.loads(token_or_bundle)
+            if isinstance(b, dict) and b.get("access"):
+                return {
+                    "access": b.get("access") or "",
+                    "refresh": b.get("refresh") or "",
+                    "sb_refresh": b.get("sb_refresh") or "",
+                    "sb_url": b.get("sb_url") or "",
+                    "sb_anon": b.get("sb_anon") or "",
+                    "age_s": b.get("age_s", -1),
+                }
+        except Exception:
+            pass
+    return {"access": token_or_bundle or "", "refresh": "", "sb_refresh": "",
+            "sb_url": "", "sb_anon": "", "age_s": -1}
+
+def _refresh_provider_via_supabase(bundle):
+    """Exchange the Supabase session refresh token for a fresh
+    session and return it (dict), or None when the exchange did
+    not produce one. The refreshed session is the only channel
+    that can carry a fresh Google provider token back to the app:
+    when the sign-in asked Google for offline access, Supabase
+    holds the provider refresh token server-side. This function
+    stores nothing — the caller reports the session in the token
+    event and the page persists it."""
+    import urllib.request
+    url = (bundle.get("sb_url") or "") + "/auth/v1/token?grant_type=refresh_token"
+    body = json.dumps({"refresh_token": bundle.get("sb_refresh") or ""}).encode("utf-8")
+    req = urllib.request.Request(url, data=body, method="POST")
+    req.add_header("apikey", bundle.get("sb_anon") or "")
+    req.add_header("Content-Type", "application/json")
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    if isinstance(data, dict) and data.get("access_token"):
+        return data
+    return None
+
+def _get_ytm_authed(bundle):
+    """Create YTMusic with user's OAuth token for personal library access.
+
+    v2.2.150: `bundle` is the parsed token bundle (see
+    _parse_token_bundle). Google's provider access token dies
+    about an hour after sign-in. When the stored one is stale
+    (age >= 50 minutes, or age unknown) and Supabase session
+    material is available, refresh the session through Supabase
+    first and spend the provider token the refreshed session
+    carries. When no refresh material exists yet (a sign-in from
+    before offline access was requested), fall back to the
+    stored token exactly as before. Either way the outcome is
+    recorded for take_token_event() and printed to the log.
+    """
     from ytmusicapi import YTMusic
-    # ytmusicapi OAuth format needs refresh token flow; use headers directly
+    access = bundle.get("access") or ""
+    try:
+        age_s = float(bundle.get("age_s", -1))
+    except Exception:
+        age_s = -1
+    has_refresh = bool(bundle.get("refresh"))
+    ev = {"event": "token_fresh", "age_s": age_s, "has_provider_refresh": has_refresh}
+    stale = (age_s < 0) or (age_s >= 3000)
+    if stale and bundle.get("sb_refresh") and bundle.get("sb_url"):
+        session = None
+        try:
+            session = _refresh_provider_via_supabase(bundle)
+        except Exception as e:
+            ev = {"event": "refresh_failed", "age_s": age_s,
+                  "has_provider_refresh": has_refresh, "detail": str(e)[:120]}
+        if session is not None:
+            ev = {"event": "refreshed", "age_s": age_s,
+                  "has_provider_refresh": has_refresh or bool(session.get("provider_refresh_token")),
+                  "session": session}
+            if session.get("provider_token"):
+                access = session["provider_token"]
+            else:
+                # The session refreshed but carries no (new)
+                # provider token — the stored one is spent as-is
+                # and the event says so, so the log can prove it.
+                ev["event"] = "refreshed_provider_unchanged"
+    elif stale:
+        # No session material to refresh with — the pre-v2.2.150
+        # behavior, with the reason on the record.
+        ev = {"event": "no_refresh_material", "age_s": age_s,
+              "has_provider_refresh": has_refresh}
+    _stash_token_event(ev)
     ytm = YTMusic()
-    ytm._headers["Authorization"] = "Bearer " + provider_token
+    ytm._headers["Authorization"] = "Bearer " + access
     return ytm
 
 def get_ytm_liked(provider_token, limit=100):
     """Get user's YouTube Music liked songs. Needs YouTube OAuth scope."""
     try:
-        ytm = _get_ytm_authed(provider_token)
+        ytm = _get_ytm_authed(_parse_token_bundle(provider_token))
         songs = ytm.get_liked_songs(limit=limit)
         tracks = []
         for item in songs.get("tracks", [])[:limit]:
@@ -308,7 +419,7 @@ def get_ytm_liked(provider_token, limit=100):
 def get_ytm_playlists(provider_token, limit=50):
     """Get user's YouTube Music playlists."""
     try:
-        ytm = _get_ytm_authed(provider_token)
+        ytm = _get_ytm_authed(_parse_token_bundle(provider_token))
         playlists = ytm.get_library_playlists(limit=limit)
         out = []
         for p in playlists[:limit]:
@@ -326,7 +437,7 @@ def get_ytm_playlists(provider_token, limit=50):
 def get_ytm_history(provider_token):
     """Get user's YouTube Music history."""
     try:
-        ytm = _get_ytm_authed(provider_token)
+        ytm = _get_ytm_authed(_parse_token_bundle(provider_token))
         history = ytm.get_history()
         tracks = []
         for item in history:
