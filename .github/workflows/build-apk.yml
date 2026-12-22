@@ -968,6 +968,33 @@ jobs:
                       try { t.join(20000); } catch (Exception e) {}
                       return result[0];
                   }
+                  /* v2.2.151: the See All screen's next new-releases batch
+                     (Python's get_new_releases_more). `have` is how many
+                     album items the page already holds; the reply is
+                     {"items":[...], "total":n, "done":bool}. Same
+                     thread+join pass-through pattern as getNewReleases,
+                     with a longer join: a batch can walk several
+                     home-feed continuations in the Python session. */
+                  @JavascriptInterface public String getNewReleasesMore(final boolean englishOnly, final int have) {
+                      final String[] result = new String[1];
+                      result[0] = "{\"items\":[],\"done\":true}";
+                      Thread t = new Thread(new Runnable() {
+                          @Override public void run() {
+                              try {
+                                  ensurePython();
+                                  if (ytmModule != null) {
+                                      PyObject r = ytmModule.callAttr("get_new_releases_more", englishOnly, have);
+                                      result[0] = r.toString();
+                                  }
+                              } catch (Exception e) {
+                                  android.util.Log.e("LynxosYTM", "getNewReleasesMore failed", e);
+                              }
+                          }
+                      });
+                      t.start();
+                      try { t.join(60000); } catch (Exception e) {}
+                      return result[0];
+                  }
                   @JavascriptInterface public String getStreamUrl(final String videoId) {
                       final String[] result = new String[1];
                       result[0] = "{\"error\":\"not attempted\"}";
