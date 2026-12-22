@@ -45,6 +45,8 @@ jobs:
         env:
           APP_VERSION_NAME: ${{ inputs.version_name }}
           APP_VERSION_CODE: ${{ inputs.version_code }}
+          YTM_OAUTH_CLIENT_ID: ${{ secrets.YTM_OAUTH_CLIENT_ID }}
+          YTM_OAUTH_CLIENT_SECRET: ${{ secrets.YTM_OAUTH_CLIENT_SECRET }}
         run: |
           echo "=== Files in repo ==="
           ls -la
@@ -68,6 +70,29 @@ jobs:
           else
             echo "WARNING: python/ytm_bridge.py not found; Python bridge skipped."
           fi
+
+          # v2.2.152: inject the YouTube OAuth client (device-code flow)
+          # into the installed bridge from repo secrets — the same
+          # pattern Lynxos Retro uses for its Drive client. The build
+          # FAILS without them: shipping a placeholder would leave the
+          # Connect YouTube Music button silently dead.
+          if [ -z "$YTM_OAUTH_CLIENT_ID" ] || [ -z "$YTM_OAUTH_CLIENT_SECRET" ]; then
+            echo "ERROR: YTM_OAUTH_CLIENT_ID / YTM_OAUTH_CLIENT_SECRET repo secrets are not set."
+            exit 1
+          fi
+          python3 - "$YTM_OAUTH_CLIENT_ID" "$YTM_OAUTH_CLIENT_SECRET" <<'PYEOF'
+          import sys
+          p = "app/src/main/python/ytm_bridge.py"
+          s = open(p).read()
+          s = s.replace("__YTM_OAUTH_CLIENT_ID__", sys.argv[1])
+          s = s.replace("__YTM_OAUTH_CLIENT_SECRET__", sys.argv[2])
+          open(p, "w").write(s)
+          PYEOF
+          if grep -q "__YTM_OAUTH_CLIENT_" app/src/main/python/ytm_bridge.py; then
+            echo "ERROR: a YouTube OAuth placeholder survived injection."
+            exit 1
+          fi
+          echo "YouTube OAuth client injected into the Python bridge."
 
           # TV (Leanback) banner so the app shows in the TV launcher row.
           mkdir -p app/src/main/res/drawable
@@ -547,6 +572,13 @@ jobs:
                           if (ytmModule == null) {
                               ytmModule = Python.getInstance().getModule("ytm_bridge");
                           }
+                          if (ytmModule != null) {
+                              /* v2.2.152: tell the bridge where the app's
+                                 private files live, so the YouTube OAuth
+                                 token file persists across restarts.
+                                 Idempotent — safe on every ensure. */
+                              try { ytmModule.callAttr("set_storage_dir", MainActivity.this.getFilesDir().getAbsolutePath()); } catch (Exception ignored) {}
+                          }
                       } catch (Exception e) {
                           android.util.Log.e("LynxosYTM", "Python init failed", e);
                       }
@@ -734,7 +766,10 @@ jobs:
                       try { t.join(20000); } catch (Exception e) {}
                       return result[0];
                   }
-                  @JavascriptInterface public String getYtmLiked(final String token, final int limit) {
+                  /* v2.2.152: the import getters no longer take a token —
+                     the Python bridge spends the app's own stored OAuth
+                     connection (see ytm_connect_* in ytm_bridge.py). */
+                  @JavascriptInterface public String getYtmLiked(final int limit) {
                       final String[] result = new String[1];
                       result[0] = "[]";
                       Thread t = new Thread(new Runnable() {
@@ -742,7 +777,7 @@ jobs:
                               try {
                                   ensurePython();
                                   if (ytmModule != null) {
-                                      PyObject r = ytmModule.callAttr("get_ytm_liked", token, limit);
+                                      PyObject r = ytmModule.callAttr("get_ytm_liked", limit);
                                       result[0] = r.toString();
                                   }
                               } catch (Exception e) {
@@ -754,7 +789,7 @@ jobs:
                       try { t.join(30000); } catch (Exception e) {}
                       return result[0];
                   }
-                  @JavascriptInterface public String getYtmPlaylists(final String token, final int limit) {
+                  @JavascriptInterface public String getYtmPlaylists(final int limit) {
                       final String[] result = new String[1];
                       result[0] = "[]";
                       Thread t = new Thread(new Runnable() {
@@ -762,7 +797,7 @@ jobs:
                               try {
                                   ensurePython();
                                   if (ytmModule != null) {
-                                      PyObject r = ytmModule.callAttr("get_ytm_playlists", token, limit);
+                                      PyObject r = ytmModule.callAttr("get_ytm_playlists", limit);
                                       result[0] = r.toString();
                                   }
                               } catch (Exception e) {
@@ -774,7 +809,7 @@ jobs:
                       try { t.join(30000); } catch (Exception e) {}
                       return result[0];
                   }
-                  @JavascriptInterface public String getYtmHistory(final String token) {
+                  @JavascriptInterface public String getYtmHistory() {
                       final String[] result = new String[1];
                       result[0] = "[]";
                       Thread t = new Thread(new Runnable() {
@@ -782,7 +817,7 @@ jobs:
                               try {
                                   ensurePython();
                                   if (ytmModule != null) {
-                                      PyObject r = ytmModule.callAttr("get_ytm_history", token);
+                                      PyObject r = ytmModule.callAttr("get_ytm_history");
                                       result[0] = r.toString();
                                   }
                               } catch (Exception e) {
@@ -794,11 +829,12 @@ jobs:
                       try { t.join(30000); } catch (Exception e) {}
                       return result[0];
                   }
-                  /* v2.2.150: drain the token event the Python bridge
+                  /* v2.2.150: drain the event the Python bridge
                      recorded during the last authed call (see
-                     ytm_bridge.take_token_event). The page persists
-                     any rotated session tokens from it and logs the
-                     transition. Pure pass-through, same pattern as
+                     ytm_bridge.take_token_event). v2.2.152: the event
+                     now carries the OAuth connection's outcomes and
+                     raw error text; the page logs them to the
+                     Playback log. Pure pass-through, same pattern as
                      the other YTM bridge methods. */
                   @JavascriptInterface public String takeTokenEvent() {
                       final String[] result = new String[1];
@@ -813,6 +849,94 @@ jobs:
                                   }
                               } catch (Exception e) {
                                   android.util.Log.e("LynxosYTM", "takeTokenEvent failed", e);
+                              }
+                          }
+                      });
+                      t.start();
+                      try { t.join(30000); } catch (Exception e) {}
+                      return result[0];
+                  }
+                  /* v2.2.152: the app's own YouTube Music connection —
+                     ytmusicapi's OAuth device-code flow, driven from
+                     the Account page. Start returns the user code +
+                     verification URL for the page to display; poll is
+                     called every few seconds while the code is shown;
+                     status is a local connected check; disconnect
+                     deletes the stored token. Pure pass-throughs, same
+                     thread+join pattern as the other YTM methods. */
+                  @JavascriptInterface public String ytmConnectStart() {
+                      final String[] result = new String[1];
+                      result[0] = "{}";
+                      Thread t = new Thread(new Runnable() {
+                          @Override public void run() {
+                              try {
+                                  ensurePython();
+                                  if (ytmModule != null) {
+                                      PyObject r = ytmModule.callAttr("ytm_connect_start");
+                                      result[0] = r.toString();
+                                  }
+                              } catch (Exception e) {
+                                  android.util.Log.e("LynxosYTM", "ytmConnectStart failed", e);
+                              }
+                          }
+                      });
+                      t.start();
+                      try { t.join(30000); } catch (Exception e) {}
+                      return result[0];
+                  }
+                  @JavascriptInterface public String ytmConnectPoll() {
+                      final String[] result = new String[1];
+                      result[0] = "{}";
+                      Thread t = new Thread(new Runnable() {
+                          @Override public void run() {
+                              try {
+                                  ensurePython();
+                                  if (ytmModule != null) {
+                                      PyObject r = ytmModule.callAttr("ytm_connect_poll");
+                                      result[0] = r.toString();
+                                  }
+                              } catch (Exception e) {
+                                  android.util.Log.e("LynxosYTM", "ytmConnectPoll failed", e);
+                              }
+                          }
+                      });
+                      t.start();
+                      try { t.join(30000); } catch (Exception e) {}
+                      return result[0];
+                  }
+                  @JavascriptInterface public String ytmConnectStatus() {
+                      final String[] result = new String[1];
+                      result[0] = "{}";
+                      Thread t = new Thread(new Runnable() {
+                          @Override public void run() {
+                              try {
+                                  ensurePython();
+                                  if (ytmModule != null) {
+                                      PyObject r = ytmModule.callAttr("ytm_connect_status");
+                                      result[0] = r.toString();
+                                  }
+                              } catch (Exception e) {
+                                  android.util.Log.e("LynxosYTM", "ytmConnectStatus failed", e);
+                              }
+                          }
+                      });
+                      t.start();
+                      try { t.join(30000); } catch (Exception e) {}
+                      return result[0];
+                  }
+                  @JavascriptInterface public String ytmDisconnect() {
+                      final String[] result = new String[1];
+                      result[0] = "{}";
+                      Thread t = new Thread(new Runnable() {
+                          @Override public void run() {
+                              try {
+                                  ensurePython();
+                                  if (ytmModule != null) {
+                                      PyObject r = ytmModule.callAttr("ytm_disconnect");
+                                      result[0] = r.toString();
+                                  }
+                              } catch (Exception e) {
+                                  android.util.Log.e("LynxosYTM", "ytmDisconnect failed", e);
                               }
                           }
                       });
