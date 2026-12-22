@@ -351,6 +351,25 @@ jobs:
               private AudioBridge audioBridgeInstance = null;
               private boolean svcBound = false;
               private boolean pageAlive = false;
+              /* v2.2.153: window recovery state. pageAliveAtMs is stamped by
+                 the page itself through AudioBridge.pageAlive() — once when
+                 its boot code finishes (the first-render signal) and again
+                 whenever it answers a native resume ping (window.lmPagePing).
+                 The watchdogs in this file rebuild the WebView when a signal
+                 that should have arrived doesn't; rebuilds are bounded per
+                 process so a genuinely broken environment can't loop. */
+              private volatile long pageAliveAtMs = 0;
+              private volatile int windowRebuilds = 0;
+              private volatile boolean windowRebuilding = false;
+              private int watchdogGen = 0;
+              private boolean wasPaused = false;
+              /* v2.2.153: the YTMusicBridge buildWebView() most recently
+                 installed (onCreate's pre-warm warms this one). */
+              private YTMusicBridge ytmBridgeInstance = null;
+              /* v2.2.153: the last OAuth callback (escaped) the page has not
+                 yet acknowledged — delivery retries until it lands, and a
+                 rebuilt window is re-offered it. See deliverAuthCallback. */
+              private volatile String pendingAuthEscaped = null;
               private Runnable pendingSvcAction;
               /* v2.2.106: a YouTube / YouTube Music link that opened the app
                  (see the manifest VIEW filter), waiting for the page to pull
@@ -560,6 +579,13 @@ jobs:
               }
               public class YTMusicBridge {
                   private PyObject ytmModule = null;
+                  /* v2.2.153: last known connect-status JSON, cached
+                     natively so a wedged Python side can never freeze an
+                     Account render (see ytmConnectStatus), and the
+                     connect-poll in-flight guard (see ytmConnectPoll). */
+                  private volatile String cachedYtmStatus = null;
+                  private final java.util.concurrent.atomic.AtomicBoolean ytmPollInFlight =
+                      new java.util.concurrent.atomic.AtomicBoolean(false);
                   public void warmup() {
                       /* v2.2.72: Called once at startup to boot Python early. */
                       ensurePython();
@@ -865,6 +891,9 @@ jobs:
                      deletes the stored token. Pure pass-throughs, same
                      thread+join pattern as the other YTM methods. */
                   @JavascriptInterface public String ytmConnectStart() {
+                      /* v2.2.153: a fresh connect flow supersedes any poll
+                         still in flight from an abandoned one. */
+                      ytmPollInFlight.set(false);
                       final String[] result = new String[1];
                       result[0] = "{}";
                       Thread t = new Thread(new Runnable() {
@@ -884,9 +913,29 @@ jobs:
                       try { t.join(30000); } catch (Exception e) {}
                       return result[0];
                   }
+                  /* v2.2.153: bounded join + in-flight guard. The token
+                     exchange POST has no timeout of its own, and the old
+                     30 s join let one slow poll freeze the page (this call
+                     is synchronous from the page's side) — the connect flow
+                     is exactly what was running when v2.2.152 wedged on
+                     return from the approval page. The page's own polls
+                     cannot overlap (setInterval plus a synchronous bridge
+                     call serializes them), but a rebuilt window's fresh
+                     page could start a second poll while the first POST
+                     still runs, so a call that arrives while one is in
+                     flight answers "pending" immediately instead of
+                     stacking another POST onto the same device code. On a
+                     join timeout the answer is "pending" too: the in-flight
+                     exchange keeps running, and the next poll re-checks the
+                     stored token first (ytm_connect_poll does exactly
+                     that), so the page converges to "connected" by itself.
+                     The JSON shape the page parses is unchanged. */
                   @JavascriptInterface public String ytmConnectPoll() {
+                      if (!ytmPollInFlight.compareAndSet(false, true)) {
+                          return "{\"status\":\"pending\"}";
+                      }
                       final String[] result = new String[1];
-                      result[0] = "{}";
+                      result[0] = null;
                       Thread t = new Thread(new Runnable() {
                           @Override public void run() {
                               try {
@@ -897,23 +946,39 @@ jobs:
                                   }
                               } catch (Exception e) {
                                   android.util.Log.e("LynxosYTM", "ytmConnectPoll failed", e);
+                              } finally {
+                                  ytmPollInFlight.set(false);
                               }
                           }
                       });
                       t.start();
-                      try { t.join(30000); } catch (Exception e) {}
-                      return result[0];
+                      try { t.join(10000); } catch (Exception e) {}
+                      if (result[0] != null) return result[0];
+                      return "{\"status\":\"pending\"}";
                   }
+                  /* v2.2.153: bounded join + native cache. The old shape
+                     joined the Python thread for up to 30 s on EVERY Account
+                     render, and the call is synchronous — a wedged Python
+                     side froze the page's JS thread (and with it the whole
+                     screen) for the full join. Now the join is ~3 s; every
+                     successful reply is cached natively, a timeout returns
+                     the last known status (the worker still updates the
+                     cache when it lands, so the shown state converges on
+                     the next render), and a first-ever call with no cache
+                     answers a plain not-connected status instead of
+                     blocking. The JSON shape the page parses is unchanged. */
                   @JavascriptInterface public String ytmConnectStatus() {
                       final String[] result = new String[1];
-                      result[0] = "{}";
+                      result[0] = null;
                       Thread t = new Thread(new Runnable() {
                           @Override public void run() {
                               try {
                                   ensurePython();
                                   if (ytmModule != null) {
                                       PyObject r = ytmModule.callAttr("ytm_connect_status");
-                                      result[0] = r.toString();
+                                      String s = r.toString();
+                                      result[0] = s;
+                                      cachedYtmStatus = s;
                                   }
                               } catch (Exception e) {
                                   android.util.Log.e("LynxosYTM", "ytmConnectStatus failed", e);
@@ -921,10 +986,15 @@ jobs:
                           }
                       });
                       t.start();
-                      try { t.join(30000); } catch (Exception e) {}
-                      return result[0];
+                      try { t.join(3000); } catch (Exception e) {}
+                      if (result[0] != null) return result[0];
+                      String cached = cachedYtmStatus;
+                      if (cached != null) return cached;
+                      return "{\"connected\": false, \"configured\": true}";
                   }
                   @JavascriptInterface public String ytmDisconnect() {
+                      /* v2.2.153: disconnecting ends any poll in flight. */
+                      ytmPollInFlight.set(false);
                       final String[] result = new String[1];
                       result[0] = "{}";
                       Thread t = new Thread(new Runnable() {
@@ -1279,6 +1349,18 @@ jobs:
                   @JavascriptInterface public void diagEvent(final String event) {
                       try { MusicService.diagLog(MainActivity.this, event); } catch (Throwable ignored) {}
                   }
+                  /* v2.2.153: the page's alive signal for the native
+                     window-recovery watchdogs. The page calls this once
+                     when its boot code finishes (first render) and again
+                     whenever window.lmPagePing() answers a resume ping.
+                     Stamps the clock the watchdogs compare against, and
+                     raises the long-standing pageAlive flag the service
+                     listener gates on (same meaning: the page's scripts
+                     are up and running). */
+                  @JavascriptInterface public void pageAlive() {
+                      pageAliveAtMs = android.os.SystemClock.uptimeMillis();
+                      pageAlive = true;
+                  }
                   /* v2.2.106: the page pulls a shared YouTube link exactly
                      once — the cold-start init call, the visibility return,
                      and the native warm-start push all funnel here. Returns
@@ -1373,6 +1455,241 @@ jobs:
                   }
               }
 
+              /* v2.2.153: Playback-log line for window-recovery events —
+                 the same diag channel every other line uses (MusicService's
+                 lm_diag ring), so the reason is readable in Settings. */
+              private void diagWindow(String event) {
+                  try { MusicService.diagLog(MainActivity.this, event); } catch (Throwable ignored) {}
+              }
+
+              /* v2.2.153: WebView construction, factored out of onCreate
+                 so the window-recovery path can build a fresh window with
+                 the exact same settings, bridges and clients. The setup
+                 lines below are onCreate's originals, moved verbatim
+                 (the local ytmBridgeInstance is now the field of the same
+                 name, and onRenderProcessGone has its new body). */
+              private WebView buildWebView() {
+                  WebView wv = new WebView(this);
+                  WebSettings s = wv.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setMediaPlaybackRequiresUserGesture(false);
+                  s.setAllowFileAccess(true);
+                  s.setAllowFileAccessFromFileURLs(true);
+                  s.setAllowUniversalAccessFromFileURLs(true);
+                  audioBridgeInstance = new AudioBridge();
+                  wv.addJavascriptInterface(audioBridgeInstance, "LynxosPlayer");
+                  /* v2.2.92: in-app updater bridge */
+                  wv.addJavascriptInterface(new UpdateBridge(), "LynxosUpdater");
+                  /* v2.2.30: YouTube Music Python bridge */
+                  ytmBridgeInstance = new YTMusicBridge();
+                  sharedYtmBridge = ytmBridgeInstance;
+                  wv.addJavascriptInterface(ytmBridgeInstance, "LynxosYTM");
+                  wv.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                          // Only main-frame navigations: the YouTube iframe's own
+                          // subframe loads must stay inside the player.
+                          if (request.isForMainFrame()) {
+                              String url = request.getUrl().toString();
+                              if (url.contains("music.youtube.com") || url.contains("youtube.com/watch") ||
+                                  url.contains("supabase.co/auth") || url.contains("accounts.google.com")) {
+                                  try {
+                                      Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                                      i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                                      view.getContext().startActivity(i);
+                                  } catch (Exception ignored) {}
+                                  return true;
+                              }
+                          }
+                          return false;
+                      }
+                      @Override
+                      public void onPageFinished(WebView view, String url) {
+                          pageAlive = true;
+                      }
+                      @Override
+                      public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
+                          /* v2.2.153: a dead renderer leaves this WebView
+                             permanently unusable — reloading INTO it (the
+                             v2.2.114 approach) re-presents the corpse,
+                             which is the permanent blank screen v2.2.152
+                             showed after browser round trips: the singleTask
+                             activity kept bringing the same dead window to
+                             the front. Build a fresh window instead
+                             (bounded, logged — see rebuildWebView) and
+                             return true so the app does not die with the
+                             renderer. (The callback is API 26+; as a
+                             WebViewClient override it is simply never
+                             invoked on the older runtimes the app still
+                             supports.) */
+                          boolean crashed = false;
+                          try { crashed = detail != null && detail.didCrash(); } catch (Exception ignored) {}
+                          rebuildWebView("renderer process gone (crash=" + crashed + ")");
+                          return true;
+                      }
+                  });
+                  // v1.8.1 fix, folded into v1.9: <input type="file"> in a WebView
+                  // does nothing unless the app provides a file chooser. This makes
+                  // the Takeout "Choose files" button open the file manager.
+                  wv.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
+                          if (filePathCallback != null) {
+                              try { filePathCallback.onReceiveValue(null); } catch (Exception ignored) {}
+                          }
+                          filePathCallback = callback;
+                          // v1.9.1: always use "*/*" so the file manager never
+                          // greys out the CSV files (params.createIntent()
+                          // carries the input's accept filter, which many
+                          // file managers can't match, leaving nothing
+                          // selectable).
+                          try {
+                              Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
+                              intent.addCategory(Intent.CATEGORY_OPENABLE);
+                              intent.setType("*/*");
+                              intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                              startActivityForResult(Intent.createChooser(intent, "Choose files"), FILE_CHOOSER_REQUEST);
+                          } catch (Exception e) {
+                              filePathCallback = null;
+                              return false;
+                          }
+                          return true;
+                      }
+                  });
+                  return wv;
+              }
+
+              /* v2.2.153: tear down the current WebView and build a fresh
+                 one through the same construction onCreate uses, then load
+                 the page exactly the way the initial load does. Bounded at
+                 2 rebuilds per process lifetime and never re-entrant;
+                 every rebuild — and every skip — is written to the Playback
+                 log. Main thread only (every caller is: the WebViewClient
+                 callback, the watchdog runnables, onResume). */
+              private void rebuildWebView(final String reason) {
+                  if (windowRebuilding) return;
+                  if (windowRebuilds >= 2) {
+                      diagWindow("window rebuild skipped (limit reached): " + reason);
+                      return;
+                  }
+                  windowRebuilding = true;
+                  try {
+                      /* The old bridge instance's karaoke TTS belongs to the
+                         dying window; shut it down before buildWebView
+                         installs the fresh instance. */
+                      try { if (audioBridgeInstance != null) audioBridgeInstance.shutdownTts(); } catch (Exception ignored) {}
+                      final WebView old = webView;
+                      pageAlive = false;
+                      WebView fresh = buildWebView();
+                      webView = fresh;
+                      setContentView(fresh);
+                      if (old != null && old != fresh) {
+                          try { old.stopLoading(); } catch (Exception ignored) {}
+                          try { old.destroy(); } catch (Exception ignored) {}
+                      }
+                      fresh.loadDataWithBaseURL(BASE_URL, readAsset("www/index.html"), "text/html", "UTF-8", null);
+                      windowRebuilds++;
+                      diagWindow("window rebuilt: " + reason);
+                      armFirstRenderWatchdog();
+                      /* A sign-in callback that never reached the old page
+                         is re-offered to the new one. */
+                      final String pending = pendingAuthEscaped;
+                      if (pending != null) {
+                          mainHandler.postDelayed(new Runnable() {
+                              @Override public void run() { deliverAuthCallback(pending, "window-rebuild"); }
+                          }, 500);
+                      }
+                  } catch (Exception e) {
+                      diagWindow("window rebuild FAILED: " + reason);
+                  } finally {
+                      windowRebuilding = false;
+                  }
+              }
+
+              /* v2.2.153: arm the first-render watchdog for the load that
+                 just started. If the page's boot signal (AudioBridge
+                 .pageAlive) has not arrived within ~6 s, rebuild the window
+                 once and log it. A generation counter retires stale arms —
+                 a newer load or rebuild supersedes them — so each arming
+                 rebuilds at most once. */
+              private void armFirstRenderWatchdog() {
+                  final int gen = ++watchdogGen;
+                  final long armedAt = android.os.SystemClock.uptimeMillis();
+                  mainHandler.postDelayed(new Runnable() {
+                      @Override public void run() {
+                          if (gen != watchdogGen) return;
+                          if (pageAliveAtMs >= armedAt) return;
+                          rebuildWebView("watchdog: no first render in 6s");
+                      }
+                  }, 6000);
+              }
+
+              /* v2.2.153: OAuth callback delivery with retry. The old shape
+                 was a single shot — a fixed 2 s delay at launch, an
+                 immediate post on a warm start — that silently dropped the
+                 callback whenever the page's scripts were not up yet, and
+                 the return from the browser is exactly when that races.
+                 Delivery now retries until the page acknowledges: the
+                 delivery script returns 'ok' only when
+                 window.handleAuthCallback exists and ran, and
+                 evaluateJavascript's value callback is the ack. A wedged
+                 renderer may never fire that callback at all, so each
+                 attempt also schedules a no-ack check that moves the retry
+                 along (the window watchdog covers the fully-dead case and
+                 re-offers via pendingAuthEscaped). Bounded at 10 attempts;
+                 the outcome is logged either way. */
+              private void deliverAuthCallback(final String escapedUrl, final String source) {
+                  final int[] attempt = new int[1];
+                  final Runnable[] step = new Runnable[1];
+                  step[0] = new Runnable() {
+                      @Override public void run() {
+                          if (webView == null) return;
+                          if (pendingAuthEscaped == null || !pendingAuthEscaped.equals(escapedUrl)) return;
+                          attempt[0]++;
+                          final int thisAttempt = attempt[0];
+                          final boolean[] acked = new boolean[1];
+                          try {
+                              webView.evaluateJavascript(
+                                  "(function(){ try { if (window.handleAuthCallback) { window.handleAuthCallback('" + escapedUrl + "'); return 'ok'; } } catch(e){} return 'no'; })()",
+                                  new ValueCallback<String>() {
+                                      @Override public void onReceiveValue(String value) {
+                                          if (acked[0]) return;
+                                          acked[0] = true;
+                                          if (value != null && value.contains("ok")) {
+                                              if (escapedUrl.equals(pendingAuthEscaped)) pendingAuthEscaped = null;
+                                              diagWindow("auth callback delivered (" + source + ", attempt " + thisAttempt + ")");
+                                          } else {
+                                              retryAuthDelivery(step[0], thisAttempt, source);
+                                          }
+                                      }
+                                  });
+                          } catch (Exception e) {
+                              retryAuthDelivery(step[0], thisAttempt, source);
+                              return;
+                          }
+                          mainHandler.postDelayed(new Runnable() {
+                              @Override public void run() {
+                                  if (!acked[0]) {
+                                      acked[0] = true;
+                                      retryAuthDelivery(step[0], thisAttempt, source);
+                                  }
+                              }
+                          }, 3000);
+                      }
+                  };
+                  step[0].run();
+              }
+
+              private void retryAuthDelivery(final Runnable step, final int attempt, final String source) {
+                  if (pendingAuthEscaped == null) return;
+                  if (attempt >= 10) {
+                      diagWindow("auth callback gave up (" + source + ", " + attempt + " attempts)");
+                      return;
+                  }
+                  mainHandler.postDelayed(step, 2000);
+              }
+
               @Override
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
@@ -1390,35 +1707,18 @@ jobs:
                           try { startActivity(battIntent); } catch (Exception ignored) {}
                       }
                   } catch (Exception ignored) {}
-                  webView = new WebView(this);
-                  WebSettings s = webView.getSettings();
-                  s.setJavaScriptEnabled(true);
-                  s.setDomStorageEnabled(true);
-                  s.setMediaPlaybackRequiresUserGesture(false);
-                  s.setAllowFileAccess(true);
-                  s.setAllowFileAccessFromFileURLs(true);
-                  s.setAllowUniversalAccessFromFileURLs(true);
-                  audioBridgeInstance = new AudioBridge();
-                  webView.addJavascriptInterface(audioBridgeInstance, "LynxosPlayer");
-                  /* v2.2.92: in-app updater bridge */
-                  webView.addJavascriptInterface(new UpdateBridge(), "LynxosUpdater");
-                  /* v2.2.30: YouTube Music Python bridge */
-                  YTMusicBridge ytmBridgeInstance = new YTMusicBridge();
-                  sharedYtmBridge = ytmBridgeInstance;
-                  webView.addJavascriptInterface(ytmBridgeInstance, "LynxosYTM");
-                  /* v2.2.78: Check if we were launched from OAuth deep link */
+                  webView = buildWebView();
+                  /* v2.2.78: Check if we were launched from OAuth deep link.
+                     v2.2.153: delivery goes through the retrying deliverer —
+                     the old fixed 2 s one-shot silently dropped the callback
+                     whenever the page was not up yet. */
                   try {
                       android.net.Uri launchUri = getIntent().getData();
                       if (launchUri != null && "com.lynxosmusic.app".equals(launchUri.getScheme())) {
                           final String launchUrl = launchUri.toString();
                           final String launchEscaped = launchUrl.replace("\\", "\\\\").replace("'", "\\'");
-                          webView.postDelayed(new Runnable() {
-                              @Override public void run() {
-                                  webView.evaluateJavascript(
-                                      "(function(){ try { if (window.handleAuthCallback) window.handleAuthCallback('" + launchEscaped + "'); } catch(e){} })()",
-                                      null);
-                              }
-                          }, 2000);
+                          pendingAuthEscaped = launchEscaped;
+                          deliverAuthCallback(launchEscaped, "launch");
                       }
                   } catch (Exception ignored) {}
                   /* v2.2.106: cold start from a shared YouTube link — stash
@@ -1446,84 +1746,14 @@ jobs:
                           }
                       }).start();
                   }
-                  webView.setWebViewClient(new WebViewClient() {
-                      @Override
-                      public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                          // Only main-frame navigations: the YouTube iframe's own
-                          // subframe loads must stay inside the player.
-                          if (request.isForMainFrame()) {
-                              String url = request.getUrl().toString();
-                              if (url.contains("music.youtube.com") || url.contains("youtube.com/watch") ||
-                                  url.contains("supabase.co/auth") || url.contains("accounts.google.com")) {
-                                  try {
-                                      Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
-                                      i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                                      view.getContext().startActivity(i);
-                                  } catch (Exception ignored) {}
-                                  return true;
-                              }
-                          }
-                          return false;
-                      }
-                      @Override
-                      public void onPageFinished(WebView view, String url) {
-                          pageAlive = true;
-                      }
-                      @Override
-                      public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
-                          /* v2.2.114: without this override, a dead
-                             WebView renderer takes the whole app down
-                             with it — on a 1-2 GB Fire TV Stick the
-                             renderer is the most likely casualty of the
-                             first minute's memory peak, and the death is
-                             silent (no crash report; the app just
-                             closes). Reload the page exactly the way the
-                             initial load below does it — same base URL,
-                             same asset — and return true to report the
-                             event handled, so a renderer kill becomes a
-                             brief page reload instead of an app death.
-                             (The callback is API 26+; as a WebViewClient
-                             override it is simply never invoked on the
-                             older runtimes the app still supports.) */
-                          try {
-                              view.loadDataWithBaseURL(BASE_URL, readAsset("www/index.html"), "text/html", "UTF-8", null);
-                          } catch (Exception ignored) {}
-                          return true;
-                      }
-                  });
-                  // v1.8.1 fix, folded into v1.9: <input type="file"> in a WebView
-                  // does nothing unless the app provides a file chooser. This makes
-                  // the Takeout "Choose files" button open the file manager.
-                  webView.setWebChromeClient(new WebChromeClient() {
-                      @Override
-                      public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
-                          if (filePathCallback != null) {
-                              try { filePathCallback.onReceiveValue(null); } catch (Exception ignored) {}
-                          }
-                          filePathCallback = callback;
-                          // v1.9.1: always use "*/*" so the file manager never
-                          // greys out the CSV files (params.createIntent()
-                          // carries the input's accept filter, which many
-                          // file managers can't match, leaving nothing
-                          // selectable).
-                          try {
-                              Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
-                              intent.addCategory(Intent.CATEGORY_OPENABLE);
-                              intent.setType("*/*");
-                              intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
-                              startActivityForResult(Intent.createChooser(intent, "Choose files"), FILE_CHOOSER_REQUEST);
-                          } catch (Exception e) {
-                              filePathCallback = null;
-                              return false;
-                          }
-                          return true;
-                      }
-                  });
                   if (savedInstanceState != null) {
                       webView.restoreState(savedInstanceState);
                   } else {
                       webView.loadDataWithBaseURL(BASE_URL, readAsset("www/index.html"), "text/html", "UTF-8", null);
                   }
+                  /* v2.2.153: if this load never signals first render,
+                     the watchdog rebuilds the window once and logs why. */
+                  armFirstRenderWatchdog();
                   setContentView(webView);
                   // Android 13+ needs this permission for the playback notification.
                   if (Build.VERSION.SDK_INT >= 33) {
@@ -1683,6 +1913,45 @@ jobs:
                   try { outState.clear(); } catch (Exception ignored) {}
               }
 
+              /* v2.2.153: resume probe. A page that already rendered emits
+                 nothing new when the app returns, so the first-render signal
+                 cannot cover returns — instead, on every return from a real
+                 backgrounding, ping the page (window.lmPagePing answers by
+                 calling the pageAlive bridge method) and rebuild the window
+                 only if the ping goes unanswered for ~6 s: a wedged or dead
+                 renderer never runs the ping. This is aimed squarely at the
+                 v2.2.152 failure — returning from the browser (the YouTube
+                 approval page, with the connect poll running in the
+                 background) to a window that never paints again. The first
+                 resume pairs with onCreate and is skipped; the load
+                 watchdog covers the cold start. */
+              @Override
+              protected void onPause() {
+                  wasPaused = true;
+                  super.onPause();
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  if (!wasPaused) return;
+                  wasPaused = false;
+                  if (webView == null) return;
+                  final long pingAt = android.os.SystemClock.uptimeMillis();
+                  try {
+                      webView.evaluateJavascript(
+                          "(function(){ try { if (window.lmPagePing) window.lmPagePing(); } catch(e){} })()",
+                          null);
+                  } catch (Exception ignored) {}
+                  mainHandler.postDelayed(new Runnable() {
+                      @Override public void run() {
+                          if (pageAliveAtMs < pingAt) {
+                              rebuildWebView("watchdog: resume ping unanswered in 6s");
+                          }
+                      }
+                  }, 6000);
+              }
+
               @Override
               protected void onDestroy() {
                   pageAlive = false;
@@ -1703,19 +1972,17 @@ jobs:
                   /* v2.2.106: warm start from a shared YouTube link — stash
                      it and push the already-loaded page to pull it. */
                   captureSharedLink(intent, true);
-                  /* v2.2.69: Forward OAuth deep link to JS */
+                  /* v2.2.69: Forward OAuth deep link to JS.
+                     v2.2.153: through the retrying deliverer — the old
+                     single immediate shot was silently dropped when the
+                     page was not ready. */
                   try {
                       android.net.Uri uri = intent.getData();
                       if (uri != null && "com.lynxosmusic.app".equals(uri.getScheme())) {
                           final String url = uri.toString();
                           final String escaped = url.replace("\\", "\\\\").replace("'", "\\'");
-                          webView.post(new Runnable() {
-                              @Override public void run() {
-                                  webView.evaluateJavascript(
-                                      "(function(){ try { if (window.handleAuthCallback) window.handleAuthCallback('" + escaped + "'); } catch(e){} })()",
-                                      null);
-                              }
-                          });
+                          pendingAuthEscaped = escaped;
+                          deliverAuthCallback(escaped, "new-intent");
                       }
                   } catch (Exception ignored) {}
               }
