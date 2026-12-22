@@ -616,7 +616,7 @@
 <!-- v2.2.89: TV-visible toast (say() shows it on TV; phones never see it). -->
 <div id="tvToast" hidden></div>
 <div id="ytplayer" aria-hidden="true"></div>
-<header class="topbar"><button class="iconbtn gold" id="tvMenuBtn" aria-label="Open menu" onclick="openTvMenu()">☰ Menu</button><span class="logo">🎵 Lynxos Music</span><small>v2.2.153</small><button class="iconbtn" id="homeSearchBtn" aria-label="Search music" style="margin-left:auto">🔍</button><button class="iconbtn gold" id="accountBtn" aria-label="Account" onclick="openAccount()"><svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 12c2.7 0 5-2.3 5-5s-2.3-5-5-5-5 2.3-5 5 2.3 5 5 5zm0 2c-3.3 0-10 1.7-10 5v3h20v-3c0-3.3-6.7-5-10-5z"/></svg></button><button class="iconbtn gold" id="topbarSettingsBtn" aria-label="Open settings">⚙️</button></header>
+<header class="topbar"><button class="iconbtn gold" id="tvMenuBtn" aria-label="Open menu" onclick="openTvMenu()">☰ Menu</button><span class="logo">🎵 Lynxos Music</span><small>v2.2.154</small><button class="iconbtn" id="homeSearchBtn" aria-label="Search music" style="margin-left:auto">🔍</button><button class="iconbtn gold" id="accountBtn" aria-label="Account" onclick="openAccount()"><svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 12c2.7 0 5-2.3 5-5s-2.3-5-5-5-5 2.3-5 5 2.3 5 5 5zm0 2c-3.3 0-10 1.7-10 5v3h20v-3c0-3.3-6.7-5-10-5z"/></svg></button><button class="iconbtn gold" id="topbarSettingsBtn" aria-label="Open settings">⚙️</button></header>
 <main>
   <section id="homeView" role="tabpanel" aria-labelledby="tab-home">
     <!-- v2.2.67: YouTube Music-style home - genre chips -->
@@ -817,7 +817,7 @@
     </div>
     <div class="card" id="settingsAboutCard" tabindex="0" aria-label="About">
       <h3>About</h3>
-      <p class="hint">Lynxos Music v2.2.153. Plays through the app's built-in player — strictly music, no interviews or talk videos — and keeps playing with the screen off. Home has your mixes and new releases from your favorite artists, Explore has genre stations, and your Library keeps songs, albums, playlists, and artists separate. Any album page has a Save album button, and every Home row has a See all button for a full vertical list. The YouTube Music button sends a song to your YouTube Music app.</p>
+      <p class="hint">Lynxos Music v2.2.154. Plays through the app's built-in player — strictly music, no interviews or talk videos — and keeps playing with the screen off. Home has your mixes and new releases from your favorite artists, Explore has genre stations, and your Library keeps songs, albums, playlists, and artists separate. Any album page has a Save album button, and every Home row has a See all button for a full vertical list. The YouTube Music button sends a song to your YouTube Music app.</p>
     </div>
   </section>
 </main>
@@ -9022,6 +9022,11 @@ function drainYtmTokenEvent(){
 var ytmPollTimer = null;
 var ytmFlow = null;      /* { user_code, verification_url } while a code is live */
 var ytmConnMsg = "";     /* one-shot message shown in the not-connected state */
+var ytmFlowDismissed = false; /* v2.2.154: a flow this page's user cancelled (or
+                                 this page gave up on) stays dismissed for this
+                                 page's lifetime, even though Python still
+                                 holds it — a rebuilt page has no such memory
+                                 and resumes it, which is the point. */
 
 function ytmBridge(){ return (typeof LynxosYTM !== "undefined") ? LynxosYTM : null; }
 function ytmDiag(msg){
@@ -9040,6 +9045,19 @@ function renderYtmConnect(){
   var box = $("ytmBox");
   if(!box) return;
   var st = ytmConnStatus();
+  /* v2.2.154: a flow that outlived this page — the window was
+     rebuilt while the user was over in the browser approving —
+     is restored from the status reply: the waiting state is
+     rebuilt from the persisted code + address and polling
+     resumes at the end of this render, so the approval is
+     collected by whichever page is alive when it lands. A flow
+     this page's user dismissed stays dismissed here. */
+  var resumeFlow = false;
+  if(!st.connected && !ytmFlow && st.pending && st.user_code &&
+     (typeof ytmFlowDismissed === "undefined" || !ytmFlowDismissed)){
+    ytmFlow = { user_code: st.user_code || "", verification_url: st.verification_url || "" };
+    resumeFlow = true;
+  }
   var h = "<div style='border-top:1px solid #333;margin-top:16px;padding-top:12px;text-align:center'>" +
     "<h3 style='color:var(--gold)'>YouTube Music</h3>";
   if(st.connected){
@@ -9062,7 +9080,9 @@ function renderYtmConnect(){
     box.innerHTML = h + "</div>";
     $("ytmOpenBtn").addEventListener("click", openYtmApproval);
     $("ytmCancelBtn").addEventListener("click", function(){
-      stopYtmPoll(); ytmFlow = null; ytmConnMsg = ""; renderYtmConnect();
+      /* v2.2.154: the flow stays alive in Python (and on disk)
+         until it expires — this page just stops watching it. */
+      stopYtmPoll(); ytmFlow = null; ytmFlowDismissed = true; ytmConnMsg = ""; renderYtmConnect();
     });
   } else {
     h += "<p style='color:#999'>Connect YouTube Music to import your liked songs and history. It uses a short code you approve in your browser, and it is separate from your Lynxos sign-in — disconnecting one does not touch the other.</p>" +
@@ -9074,6 +9094,9 @@ function renderYtmConnect(){
     $("ytmConnectBtn").addEventListener("click", startYtmConnect);
     $("importYtmBtn").addEventListener("click", importFromYouTubeMusic);
   }
+  /* v2.2.154: a restored flow resumes its polling here, once
+     the waiting state above is on screen. */
+  if(resumeFlow) startYtmPoll();
 }
 function startYtmConnect(){
   var b = ytmBridge();
@@ -9083,6 +9106,7 @@ function startYtmConnect(){
     return;
   }
   ytmConnMsg = "";
+  ytmFlowDismissed = false;
   say("Getting a sign-in code from YouTube.");
   var res = null;
   try { res = JSON.parse(b.ytmConnectStart()); } catch(e){ res = { status: "error", error: (e && e.message) ? e.message : String(e) }; }
@@ -9114,7 +9138,7 @@ function startYtmPoll(){
   ytmPollTimer = setInterval(function(){
     tries++;
     if(tries > 180){
-      stopYtmPoll(); ytmFlow = null;
+      stopYtmPoll(); ytmFlow = null; ytmFlowDismissed = true;
       ytmConnMsg = "That code expired. Tap Connect YouTube Music to get a new one.";
       renderYtmConnect();
       return;
