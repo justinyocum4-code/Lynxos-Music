@@ -349,8 +349,94 @@ _storage_dir = None
 # cached; disconnect/connect-success clear it.
 _ytm_oauth = None
 
-# The in-flight device flow: {"device_code", "expires_at"}.
+# The in-flight device flow: {"device_code", "user_code",
+# "verification_url", "expires_at"}. v2.2.154: the moment a flow
+# is created it is also persisted to ytm_flow.json in the storage
+# dir (see _persist_flow), because on Justin's phone Android
+# kills the WebView renderer while the app sits backgrounded on
+# the approval page — the page that owned the flow dies with it,
+# and a flow held only in memory (this variable, or the page's)
+# orphans the approval: the user approves, comes back, and the
+# app has forgotten the handshake. On disk, whichever page or
+# process comes back to life can pick the flow up and finish it.
 _pending_flow = None
+
+def _flow_path():
+    if not _storage_dir:
+        return None
+    import os
+    return os.path.join(_storage_dir, "ytm_flow.json")
+
+def _persist_flow():
+    """Write the pending flow to disk. Best-effort: a failed
+    write only loses the crash-survival property, never the
+    flow itself."""
+    p = _flow_path()
+    if not p or not _pending_flow:
+        return
+    try:
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(_pending_flow, f)
+    except Exception:
+        pass
+
+def _clear_flow_file():
+    p = _flow_path()
+    if not p:
+        return
+    try:
+        import os
+        os.remove(p)
+    except Exception:
+        pass
+
+def _drop_flow():
+    """End the pending flow everywhere: memory and disk."""
+    global _pending_flow
+    _pending_flow = None
+    _clear_flow_file()
+
+def _restore_flow():
+    """Reload a persisted flow into memory (a fresh process, or
+    a page rebuilt after its window died, asks for status/poll
+    with _pending_flow empty). Shape-checked only; the caller
+    (_live_flow / ytm_connect_poll) owns the expiry check, so an
+    expired file is dropped there and never resurrects."""
+    global _pending_flow
+    if _pending_flow is not None:
+        return
+    p = _flow_path()
+    if not p:
+        return
+    try:
+        with open(p, encoding="utf-8") as f:
+            data = json.load(f)
+        if not data.get("device_code"):
+            return
+        _pending_flow = {
+            "device_code": data.get("device_code", ""),
+            "user_code": data.get("user_code", ""),
+            "verification_url": data.get("verification_url", ""),
+            "expires_at": float(data.get("expires_at", 0)),
+        }
+    except Exception:
+        _pending_flow = None
+
+def _live_flow():
+    """The pending flow if it is still within its lifetime,
+    restoring it from disk first if this process never held it.
+    An expired flow — in memory or restored — is dropped from
+    both and reported as no flow."""
+    global _pending_flow
+    import time
+    if _pending_flow is None:
+        _restore_flow()
+    if _pending_flow is None:
+        return None
+    if time.time() > _pending_flow["expires_at"]:
+        _drop_flow()
+        return None
+    return _pending_flow
 
 def set_storage_dir(path):
     """Called by the Java bridge with the app's files dir."""
@@ -394,9 +480,21 @@ def _token_file_ok():
 
 def ytm_connect_status():
     """{"connected": bool, "configured": bool} — a purely local
-    check (file presence + shape); no network."""
-    return json.dumps({"connected": _token_file_ok(),
-                       "configured": _oauth_configured()})
+    check (file presence + shape); no network. v2.2.154: while a
+    device flow is still pending, the reply also carries
+    "pending": true plus the flow's user_code and
+    verification_url, so a page that was rebuilt while the user
+    was over in the browser can restore the waiting state and
+    resume polling (the existing fields are unchanged)."""
+    out = {"connected": _token_file_ok(),
+           "configured": _oauth_configured()}
+    if not out["connected"]:
+        flow = _live_flow()
+        if flow:
+            out["pending"] = True
+            out["user_code"] = flow.get("user_code", "")
+            out["verification_url"] = flow.get("verification_url", "")
+    return json.dumps(out)
 
 def ytm_connect_start():
     """Step 1 of the device flow: ask Google (through the library's
@@ -409,14 +507,24 @@ def ytm_connect_start():
         if not _oauth_configured():
             return json.dumps({"status": "error", "error": "not_configured"})
         if _token_file_ok():
+            # A stored connection supersedes any flow still
+            # lying around; forget the flow everywhere.
+            _drop_flow()
             return json.dumps({"status": "connected"})
         code = _oauth_credentials().get_code()
-        _pending_flow = {
-            "device_code": code.get("device_code", ""),
-            "expires_at": time.time() + float(code.get("expires_in", 1800)),
-        }
         # Same consent URL shape the library's own prompt builds.
         url = code.get("verification_url", "") + "?user_code=" + code.get("user_code", "")
+        _pending_flow = {
+            "device_code": code.get("device_code", ""),
+            "user_code": code.get("user_code", ""),
+            "verification_url": url,
+            "expires_at": time.time() + float(code.get("expires_in", 1800)),
+        }
+        # v2.2.154: persist before returning, so the flow
+        # survives the window death this handshake provokes
+        # (the user leaves for the browser; Android may kill
+        # the renderer while the app is backgrounded).
+        _persist_flow()
         return json.dumps({"status": "code",
                            "user_code": code.get("user_code", ""),
                            "verification_url": url,
@@ -435,10 +543,16 @@ def ytm_connect_poll():
     try:
         if _token_file_ok():
             return json.dumps({"status": "connected"})
+        if _pending_flow is None:
+            # v2.2.154: this process may never have held the
+            # flow (the window/process that started it died
+            # while the user was approving) — pick it up from
+            # disk before declaring there is none.
+            _restore_flow()
         if not _pending_flow:
             return json.dumps({"status": "none"})
         if time.time() > _pending_flow["expires_at"]:
-            _pending_flow = None
+            _drop_flow()
             return json.dumps({"status": "expired"})
         raw = _oauth_credentials().token_from_code(_pending_flow["device_code"])
         if raw.get("access_token"):
@@ -458,7 +572,7 @@ def ytm_connect_poll():
             )
             tok.update(raw)
             tok.local_cache = Path(_token_path())
-            _pending_flow = None
+            _drop_flow()
             _ytm_oauth = None
             _stash_token_event({"event": "connected"})
             return json.dumps({"status": "connected"})
@@ -468,11 +582,11 @@ def ytm_connect_poll():
         if err == "slow_down":
             return json.dumps({"status": "pending", "slow_down": True})
         if err == "access_denied":
-            _pending_flow = None
+            _drop_flow()
             _stash_token_event({"event": "connect_denied"})
             return json.dumps({"status": "denied"})
         if err == "expired_token":
-            _pending_flow = None
+            _drop_flow()
             return json.dumps({"status": "expired"})
         if err:
             detail = err
@@ -488,10 +602,10 @@ def ytm_connect_poll():
 
 def ytm_disconnect():
     """Forget the connection: delete the token file and drop the
-    cached client and any pending flow."""
+    cached client and any pending flow (memory and disk)."""
     global _pending_flow, _ytm_oauth
     import os
-    _pending_flow = None
+    _drop_flow()
     _ytm_oauth = None
     p = _token_path()
     if p:
