@@ -616,7 +616,7 @@
 <!-- v2.2.89: TV-visible toast (say() shows it on TV; phones never see it). -->
 <div id="tvToast" hidden></div>
 <div id="ytplayer" aria-hidden="true"></div>
-<header class="topbar"><button class="iconbtn gold" id="tvMenuBtn" aria-label="Open menu" onclick="openTvMenu()">☰ Menu</button><span class="logo">🎵 Lynxos Music</span><small>v2.2.151</small><button class="iconbtn" id="homeSearchBtn" aria-label="Search music" style="margin-left:auto">🔍</button><button class="iconbtn gold" id="accountBtn" aria-label="Account" onclick="openAccount()"><svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 12c2.7 0 5-2.3 5-5s-2.3-5-5-5-5 2.3-5 5 2.3 5 5 5zm0 2c-3.3 0-10 1.7-10 5v3h20v-3c0-3.3-6.7-5-10-5z"/></svg></button><button class="iconbtn gold" id="topbarSettingsBtn" aria-label="Open settings">⚙️</button></header>
+<header class="topbar"><button class="iconbtn gold" id="tvMenuBtn" aria-label="Open menu" onclick="openTvMenu()">☰ Menu</button><span class="logo">🎵 Lynxos Music</span><small>v2.2.152</small><button class="iconbtn" id="homeSearchBtn" aria-label="Search music" style="margin-left:auto">🔍</button><button class="iconbtn gold" id="accountBtn" aria-label="Account" onclick="openAccount()"><svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 12c2.7 0 5-2.3 5-5s-2.3-5-5-5-5 2.3-5 5 2.3 5 5 5zm0 2c-3.3 0-10 1.7-10 5v3h20v-3c0-3.3-6.7-5-10-5z"/></svg></button><button class="iconbtn gold" id="topbarSettingsBtn" aria-label="Open settings">⚙️</button></header>
 <main>
   <section id="homeView" role="tabpanel" aria-labelledby="tab-home">
     <!-- v2.2.67: YouTube Music-style home - genre chips -->
@@ -817,7 +817,7 @@
     </div>
     <div class="card" id="settingsAboutCard" tabindex="0" aria-label="About">
       <h3>About</h3>
-      <p class="hint">Lynxos Music v2.2.151. Plays through the app's built-in player — strictly music, no interviews or talk videos — and keeps playing with the screen off. Home has your mixes and new releases from your favorite artists, Explore has genre stations, and your Library keeps songs, albums, playlists, and artists separate. Any album page has a Save album button, and every Home row has a See all button for a full vertical list. The YouTube Music button sends a song to your YouTube Music app.</p>
+      <p class="hint">Lynxos Music v2.2.152. Plays through the app's built-in player — strictly music, no interviews or talk videos — and keeps playing with the screen off. Home has your mixes and new releases from your favorite artists, Explore has genre stations, and your Library keeps songs, albums, playlists, and artists separate. Any album page has a Save album button, and every Home row has a See all button for a full vertical list. The YouTube Music button sends a song to your YouTube Music app.</p>
     </div>
   </section>
 </main>
@@ -8687,16 +8687,6 @@ function sbClearTokens(){
     localStorage.removeItem("lm_sb_user");
   } catch(e){}
 }
-/* v2.2.150: age in seconds of the stored YouTube provider token,
-   or -1 when its capture time is unknown (any token saved before
-   this version, or one that arrived without a stamp). */
-function sbProviderAgeS(){
-  try {
-    var at = parseInt(localStorage.getItem("lm_sb_provider_at") || "0", 10) || 0;
-    if(!at) return -1;
-    return Math.max(0, Math.floor((Date.now() - at) / 1000));
-  } catch(e){ return -1; }
-}
 function sbGetUser(){
   try {
     var u = localStorage.getItem("lm_sb_user");
@@ -8827,16 +8817,14 @@ function renderAccount(){
       (avatar ? "<img src='" + esc(avatar) + "' alt='' style='width:80px;height:80px;border-radius:50%'>" : "<div style='font-size:60px'>👤</div>") +
       "<h3 style='color:var(--gold)'>" + esc(name) + "</h3>" +
       "<p style='color:#999'>" + esc(user.email || "") + "</p>" +
-      "<button class='btn' id='importYtmBtn' style='margin-top:8px'>Import from YouTube Music</button>" +
-      "<div id='importStatus' style='margin-top:8px'></div>" +
       "<div id='syncStatus' style='margin-top:8px;color:#999'>" + esc(syncStatusText()) + "</div>" +
       "<button class='btn' id='syncNowBtn' style='margin-top:8px'>Sync now</button>" +
       "<button class='btn' id='signOutBtn' style='margin-top:8px'>Sign out</button>" +
+      "<div id='ytmBox'></div>" +
       "</div>";
     $("signOutBtn").addEventListener("click", function(){
       sbClearTokens(); renderAccount(); say("Signed out.");
     });
-    $("importYtmBtn").addEventListener("click", importFromYouTubeMusic);
     $("syncNowBtn").addEventListener("click", function(){
       cloudSyncNow();
     });
@@ -8850,7 +8838,7 @@ function renderAccount(){
       "<div style='text-align:center;padding:20px'>" +
       "<div style='font-size:60px'>👤</div>" +
       "<h3 style='color:var(--gold)'>Sign in</h3>" +
-      "<p style='color:#999'>Sign in with Google to save your progress and import your YouTube Music library.</p>" +
+      "<p style='color:#999'>Sign in with Google to save your progress and sync your library across devices.</p>" +
       /* v2.2.112: no Google button on Fire TV — it has no usable browser
          for OAuth (see the tv-link header note); the code sign-in below
          is the TV door. v2.2.141: a Google TV that CAN finish a browser
@@ -8859,11 +8847,16 @@ function renderAccount(){
          the QR code stays the only door. Phone/tablet markup unchanged. */
       ((IS_TV && !tvGoogleLoginAvailable()) ? "" : "<button class='btn' id='googleSignInBtn' style='margin-top:12px'>Sign in with Google</button>") +
       "<br><button class='btn' id='qrSignInBtn' style='margin-top:8px'>Sign in with QR code</button>" +
+      "<div id='ytmBox'></div>" +
       "</div>";
     var _gBtn = $("googleSignInBtn");
     if(_gBtn) _gBtn.addEventListener("click", startGoogleLogin);
     $("qrSignInBtn").addEventListener("click", startTvLink);
   }
+  /* v2.2.152: the YouTube Music connection section renders into
+     #ytmBox in both sign-in states — the connection is independent
+     of the Supabase session, so it is offered signed in or out. */
+  try { renderYtmConnect(); } catch(e){}
   /* v2.2.92: restore TV focus after the rebuild (old focused node is gone). */
   if(IS_TV){
     try {
@@ -8992,14 +8985,15 @@ function handleAuthCallback(url){
     }
   } catch(e){ console.log("auth callback: " + e.message); }
 }
-/* v2.2.150: after a YouTube bridge call, collect the token event
-   the bridge recorded (fresh / refreshed / refresh failed / no
-   refresh material). A refresh rotates the Supabase session —
-   the rotated tokens ride back in the event and are persisted
-   here so nothing the bridge refreshed is lost — and the
-   transition lands in the Playback log via diagEvent, in the
-   same style as the player's own entries, so the next "sync
-   failed" report can be diagnosed from the log. */
+/* v2.2.152: after a YouTube bridge call, drain the event the
+   bridge recorded. The channel now carries the OAuth connection's
+   outcomes and — most importantly — the RAW error text of any
+   failed import or connect step (import_error), which is written
+   to the Playback log verbatim via diagEvent. Until v2.2.151 that
+   text was discarded and failures collapsed into a canned
+   on-screen line; the session-rotation payload this function used
+   to persist belonged to the retired borrowed-token import path
+   and is gone with it. */
 function drainYtmTokenEvent(){
   try {
     if(typeof LynxosYTM === "undefined" || !LynxosYTM.takeTokenEvent) return;
@@ -9007,67 +9001,194 @@ function drainYtmTokenEvent(){
     if(!raw) return;
     var ev = JSON.parse(raw);
     if(!ev) return;
-    /* v2.2.151: the bridge now attaches the RAW import error to the
-       event (import_error) — write it to the Playback log verbatim,
-       so a failed import can be diagnosed from Settings instead of
-       collapsing into a canned on-screen line. */
     if(ev.import_error){
       try { if(typeof LynxosPlayer !== "undefined" && LynxosPlayer.diagEvent) LynxosPlayer.diagEvent("ytm import error " + String(ev.import_error)); } catch(e){}
     }
-    if(!ev.event) return;
-    var line = "ytm token " + ev.event +
-      " age=" + (typeof ev.age_s === "number" && ev.age_s >= 0 ? Math.round(ev.age_s) + "s" : "?") +
-      " providerRefresh=" + (ev.has_provider_refresh ? "yes" : "no");
-    try { if(typeof LynxosPlayer !== "undefined" && LynxosPlayer.diagEvent) LynxosPlayer.diagEvent(line); } catch(e){}
-    if(ev.session && ev.session.access_token){
-      var cur = sbGetTokens() || {};
-      sbSaveTokens(ev.session.access_token, ev.session.refresh_token || cur.refresh || "",
-        ev.session.provider_token || cur.provider || "",
-        ev.session.expires_at ? ev.session.expires_at * 1000 : 0,
-        ev.session.provider_refresh_token || cur.providerRefresh || "");
-      if(ev.session.user && ev.session.user.id){
-        try { localStorage.setItem("lm_sb_user", JSON.stringify(ev.session.user)); } catch(e){}
-      }
+    if(ev.event){
+      try { if(typeof LynxosPlayer !== "undefined" && LynxosPlayer.diagEvent) LynxosPlayer.diagEvent("ytm " + String(ev.event).replace(/_/g, " ")); } catch(e){}
     }
   } catch(e){}
 }
-/* v2.2.71: Import liked songs, playlists, history from YouTube Music */
-function importFromYouTubeMusic(){
-  var status = $("importStatus");
-  if(status) status.innerHTML = "<p style='color:#999'>Importing from YouTube Music…</p>";
-  say("Importing your YouTube Music library.");
-  var tokens = sbGetTokens();
-  var token = tokens && tokens.provider;
-  if(!token){
-    if(status) status.innerHTML = "<p style='color:#f66'>No YouTube access. Try signing out and back in.</p>";
-    say("Couldn't access YouTube. Try signing out and back in.");
+/* ================= v2.2.152: YouTube Music connection =================
+   The app's OWN YouTube Music connection (OAuth device-code flow in
+   the Python bridge), replacing the borrowed Supabase provider token
+   the import used to spend — that token never carried the YouTube
+   library scope (proven on device: "Request had insufficient
+   authentication scopes", HTTP 403). The connection is independent
+   of the Supabase sign-in above: it lives in the app's private
+   storage, refreshes itself, and survives sign-outs. Every state is
+   plain text and every control is a labelled button — nothing here
+   is icon-only. */
+var ytmPollTimer = null;
+var ytmFlow = null;      /* { user_code, verification_url } while a code is live */
+var ytmConnMsg = "";     /* one-shot message shown in the not-connected state */
+
+function ytmBridge(){ return (typeof LynxosYTM !== "undefined") ? LynxosYTM : null; }
+function ytmDiag(msg){
+  try { if(typeof LynxosPlayer !== "undefined" && LynxosPlayer.diagEvent) LynxosPlayer.diagEvent(msg); } catch(e){}
+}
+function ytmConnStatus(){
+  var b = ytmBridge();
+  if(!b || !b.ytmConnectStatus) return { connected: false, configured: false };
+  try { return JSON.parse(b.ytmConnectStatus()) || { connected: false }; }
+  catch(e){ return { connected: false, configured: false }; }
+}
+function stopYtmPoll(){
+  if(ytmPollTimer){ try { clearInterval(ytmPollTimer); } catch(e){} ytmPollTimer = null; }
+}
+function renderYtmConnect(){
+  var box = $("ytmBox");
+  if(!box) return;
+  var st = ytmConnStatus();
+  var h = "<div style='border-top:1px solid #333;margin-top:16px;padding-top:12px;text-align:center'>" +
+    "<h3 style='color:var(--gold)'>YouTube Music</h3>";
+  if(st.connected){
+    stopYtmPoll(); ytmFlow = null;
+    h += "<p style='color:#8f8'>YouTube Music is connected.</p>" +
+      "<button class='btn' id='importYtmBtn' style='margin-top:8px'>Import from YouTube Music</button>" +
+      "<div id='importStatus' style='margin-top:8px'></div>" +
+      "<button class='btn' id='ytmDisconnectBtn' style='margin-top:8px'>Disconnect YouTube Music</button>";
+    box.innerHTML = h + "</div>";
+    $("importYtmBtn").addEventListener("click", importFromYouTubeMusic);
+    $("ytmDisconnectBtn").addEventListener("click", disconnectYouTubeMusic);
+  } else if(ytmFlow){
+    h += "<p style='color:#ccc'>Enter this code to connect:</p>" +
+      "<p id='ytmCodeText' style='font-size:34px;letter-spacing:6px;color:var(--gold);font-weight:bold'>" + esc(ytmFlow.user_code) + "</p>" +
+      "<p style='color:#ccc'>On your phone or computer, open this address and enter the code:</p>" +
+      "<p id='ytmUrlText' style='color:#ccc'>" + esc(ytmFlow.verification_url) + "</p>" +
+      "<button class='btn' id='ytmOpenBtn' style='margin-top:8px'>Open the approval page</button>" +
+      "<p id='ytmWaitMsg' style='color:#999;margin-top:8px'>Waiting for you to approve. This page checks on its own — come back here when you are done.</p>" +
+      "<button class='btn' id='ytmCancelBtn' style='margin-top:8px'>Cancel</button>";
+    box.innerHTML = h + "</div>";
+    $("ytmOpenBtn").addEventListener("click", openYtmApproval);
+    $("ytmCancelBtn").addEventListener("click", function(){
+      stopYtmPoll(); ytmFlow = null; ytmConnMsg = ""; renderYtmConnect();
+    });
+  } else {
+    h += "<p style='color:#999'>Connect YouTube Music to import your liked songs and history. It uses a short code you approve in your browser, and it is separate from your Lynxos sign-in — disconnecting one does not touch the other.</p>" +
+      "<button class='btn' id='ytmConnectBtn' style='margin-top:8px'>Connect YouTube Music</button>" +
+      "<button class='btn' id='importYtmBtn' style='margin-top:8px'>Import from YouTube Music</button>" +
+      "<div id='importStatus' style='margin-top:8px'></div>" +
+      (ytmConnMsg ? "<p style='color:#f66;margin-top:8px'>" + esc(ytmConnMsg) + "</p>" : "");
+    box.innerHTML = h + "</div>";
+    $("ytmConnectBtn").addEventListener("click", startYtmConnect);
+    $("importYtmBtn").addEventListener("click", importFromYouTubeMusic);
+  }
+}
+function startYtmConnect(){
+  var b = ytmBridge();
+  if(!b || !b.ytmConnectStart){
+    ytmConnMsg = "The YouTube bridge is missing in this build.";
+    renderYtmConnect();
     return;
   }
+  ytmConnMsg = "";
+  say("Getting a sign-in code from YouTube.");
+  var res = null;
+  try { res = JSON.parse(b.ytmConnectStart()); } catch(e){ res = { status: "error", error: (e && e.message) ? e.message : String(e) }; }
+  drainYtmTokenEvent();
+  if(res && res.status === "connected"){
+    renderYtmConnect();
+    say("YouTube Music is already connected.");
+    return;
+  }
+  if(res && res.status === "code"){
+    ytmFlow = { user_code: res.user_code || "", verification_url: res.verification_url || "" };
+    ytmDiag("ytm connect started");
+    renderYtmConnect();
+    say("Your code is " + ytmFlow.user_code + ". Open the approval page and enter it, then come back here.");
+    startYtmPoll();
+    return;
+  }
+  var errTxt = (res && res.error === "not_configured")
+    ? "YouTube connection is not set up in this build."
+    : ("Could not start the YouTube connection. " + ((res && res.error) ? res.error : "Unknown error."));
+  ytmConnMsg = errTxt;
+  ytmDiag("ytm connect error " + errTxt);
+  renderYtmConnect();
+  say(errTxt);
+}
+function startYtmPoll(){
+  stopYtmPoll();
+  var tries = 0;
+  ytmPollTimer = setInterval(function(){
+    tries++;
+    if(tries > 180){
+      stopYtmPoll(); ytmFlow = null;
+      ytmConnMsg = "That code expired. Tap Connect YouTube Music to get a new one.";
+      renderYtmConnect();
+      return;
+    }
+    var b = ytmBridge();
+    if(!b || !b.ytmConnectPoll) return;
+    var res = null;
+    try { res = JSON.parse(b.ytmConnectPoll()); } catch(e){ return; }
+    drainYtmTokenEvent();
+    if(!res) return;
+    if(res.status === "connected"){
+      stopYtmPoll(); ytmFlow = null; ytmConnMsg = "";
+      renderYtmConnect();
+      say("YouTube Music is connected. You can import now.");
+    } else if(res.status === "denied"){
+      stopYtmPoll(); ytmFlow = null;
+      ytmConnMsg = "The sign-in was not approved. Tap Connect YouTube Music to try again.";
+      renderYtmConnect();
+      say(ytmConnMsg);
+    } else if(res.status === "expired"){
+      stopYtmPoll(); ytmFlow = null;
+      ytmConnMsg = "That code expired. Tap Connect YouTube Music to get a new one.";
+      renderYtmConnect();
+      say(ytmConnMsg);
+    }
+    /* "pending" and transient errors: keep waiting — the code
+       stays on screen and the next poll tries again. */
+  }, 5000);
+}
+function openYtmApproval(){
+  if(!ytmFlow) return;
+  var url = ytmFlow.verification_url;
+  try {
+    if(typeof LynxosPlayer !== "undefined" && LynxosPlayer.openUrl){
+      var opened = LynxosPlayer.openUrl(url);
+      if(opened === false){
+        say("This device could not open a browser. On your phone or computer, go to the address shown on this screen and enter the code.");
+        return;
+      }
+      say("Opening the approval page. Enter the code shown here, then come back to this screen.");
+      return;
+    }
+  } catch(e){}
+  say("On your phone or computer, go to the address shown on this screen and enter the code.");
+}
+function disconnectYouTubeMusic(){
+  var b = ytmBridge();
+  stopYtmPoll(); ytmFlow = null; ytmConnMsg = "";
+  try { if(b && b.ytmDisconnect) b.ytmDisconnect(); } catch(e){}
+  drainYtmTokenEvent();
+  renderYtmConnect();
+  say("YouTube Music disconnected.");
+}
+/* v2.2.71: Import liked songs and history from YouTube Music.
+   v2.2.152: the import spends the app's own OAuth connection —
+   no Supabase tokens, no bundle. Not connected means exactly one
+   message, never a fake connection error. */
+function importFromYouTubeMusic(){
+  var status = $("importStatus");
+  var st = ytmConnStatus();
+  if(!st.connected){
+    if(status) status.innerHTML = "<p style='color:#f66'>Connect YouTube Music first \u2014 use the Connect YouTube Music button above.</p>";
+    say("Connect YouTube Music first.");
+    return;
+  }
+  if(status) status.innerHTML = "<p style='color:#999'>Importing from YouTube Music\u2026</p>";
+  say("Importing your YouTube Music library.");
   try {
     if (typeof LynxosYTM === "undefined" || !LynxosYTM.getYtmLiked) {
       throw new Error("bridge missing");
     }
-    /* v2.2.150: the bridge gets a token bundle, not a bare token —
-       the YouTube provider token, the provider refresh token
-       (present only after a sign-in that asked for offline
-       access), the Supabase session refresh token, the provider
-       token's age, and the Supabase endpoint config. When the
-       provider token is stale the bridge refreshes the session
-       through Supabase and spends any fresh provider token the
-       session carries; drainYtmTokenEvent() then persists the
-       rotated session and logs the transition. The Java bridge
-       passes the string through to Python untouched. */
-    var bundle = JSON.stringify({
-      access: token,
-      refresh: (tokens && tokens.providerRefresh) || "",
-      sb_refresh: (tokens && tokens.refresh) || "",
-      sb_url: SUPABASE_URL,
-      sb_anon: SB_ANON,
-      age_s: sbProviderAgeS()
-    });
     var imported = 0;
     var likedErr = "", histErr = "";
-    var liked = JSON.parse(LynxosYTM.getYtmLiked(bundle, 100));
+    var liked = JSON.parse(LynxosYTM.getYtmLiked(100));
     drainYtmTokenEvent();
     if(liked && liked.error) likedErr = String(liked.error);
     else if(liked && liked.length){
@@ -9077,7 +9198,7 @@ function importFromYouTubeMusic(){
         if(track.videoId && !isLiked(track.videoId)){ toggleLike(track); imported++; }
       });
     }
-    var hist = JSON.parse(LynxosYTM.getYtmHistory(bundle));
+    var hist = JSON.parse(LynxosYTM.getYtmHistory());
     drainYtmTokenEvent();
     if(hist && hist.error) histErr = String(hist.error);
     else if(hist && hist.length){
@@ -9086,21 +9207,17 @@ function importFromYouTubeMusic(){
           thumb: t.thumb || t.art || "", art: t.art || t.thumb || "" });
       });
     }
-    /* v2.2.135: say what actually happened — an expired or refused token
-       used to look exactly like "no liked songs". */
+    /* Say what actually happened — a refused or revoked connection
+       must not look like "no liked songs". v2.2.152: the OAuth
+       connection refreshes itself, so a 401 now means the
+       connection itself was refused or revoked — the remedy is
+       Disconnect + Connect, not signing out of the app. Only
+       genuinely network-shaped errors get the connection wording;
+       anything else points at the Playback log, where the bridge
+       writes the real error text (see drainYtmTokenEvent). */
     function importErrText(err){
-      /* v2.2.150: say WHY a signed-in user is being asked to sign
-         in again — YouTube access rides on a Google token that
-         lasts about an hour; the sign-in that stays alive is the
-         app's own session, a different credential.
-         v2.2.151: the fallback no longer blames the connection for
-         errors that have nothing to do with the network (a bridge
-         AttributeError wore that line for months). Only genuinely
-         network-shaped errors get the connection wording; anything
-         else points at the Playback log, where the bridge now
-         writes the real error text (see drainYtmTokenEvent). */
-      if(/401|unauthorized|TOKEN_EXPIRED/i.test(err)) return "Your YouTube access expired — it lasts about an hour after signing in, even though the app still shows you signed in. Sign out and back in, then try again.";
-      if(/403|forbidden/i.test(err)) return "YouTube refused access. Sign out and back in and make sure YouTube access is granted.";
+      if(/401|unauthorized|invalid_grant|refresh/i.test(err)) return "Your YouTube connection was refused \u2014 it may have been revoked. Disconnect YouTube Music and connect again, then try the import once more.";
+      if(/403|forbidden/i.test(err)) return "YouTube refused access. Disconnect YouTube Music and connect again, and make sure you approve the YouTube permission.";
       if(/timed out|timeout|connection|network|unreachable|getaddrinfo|name or service|socket|econn|ssl|certificate/i.test(err)) return "YouTube import failed. Check your connection and try again.";
       return "YouTube import failed. The details are in Settings, in the Playback log.";
     }
@@ -9114,9 +9231,9 @@ function importFromYouTubeMusic(){
     }
     renderHome();
   } catch(e){
-    /* v2.2.151: same honesty rule as importErrText — a page-side
-       failure (bridge missing, bad reply) is not a connection
-       problem; log the real text and point at the log. */
+    /* Same honesty rule as importErrText — a page-side failure
+       (bridge missing, bad reply) is not a connection problem;
+       log the real text and point at the log. */
     try { if(typeof LynxosPlayer !== "undefined" && LynxosPlayer.diagEvent) LynxosPlayer.diagEvent("ytm import error " + (e && e.message ? e.message : String(e))); } catch(e2){}
     if(status) status.innerHTML = "<p style='color:#f66'>Import failed. The details are in Settings, in the Playback log.</p>";
     say("Import failed.");
