@@ -290,12 +290,13 @@ def get_mood_playlists(params, limit=50):
     except Exception as e:
         return json.dumps({"error": str(e)})
 
-# v2.2.150: token state from the most recent authed call. The page
-# drains it through take_token_event() after each import call: a
-# refresh performed here rotates the Supabase session, and the
-# rotated tokens ride back in the event so the page can persist
-# them — a refresh whose result was lost would strand the session.
-# Every transition is also printed (logcat) so it survives in logs.
+# v2.2.150: event state from the most recent authed call. The page
+# drains it through take_token_event() after each import/connect
+# call and writes what it carries into the Playback log. v2.2.152:
+# the channel now carries the OAuth connection's outcomes and raw
+# error text (see _stash_import_error) — the Supabase session
+# rotation it used to ferry is retired with the borrowed-token
+# import path below.
 _last_token_event = None
 
 def _stash_token_event(ev):
@@ -313,107 +314,210 @@ def take_token_event():
     _last_token_event = None
     return json.dumps(ev or {})
 
-def _parse_token_bundle(token_or_bundle):
-    """The page passes a JSON bundle: {access, refresh, sb_refresh,
-    sb_url, sb_anon, age_s} — the YouTube provider token, the
-    provider refresh token, the Supabase session refresh token,
-    the Supabase endpoint config, and the provider token's age in
-    seconds (-1 = unknown). A bare token string (any older caller)
-    still works and simply has no refresh material."""
-    if isinstance(token_or_bundle, str) and token_or_bundle.startswith("{"):
+# ------------------------------------------------------------------
+# v2.2.152: the app's OWN YouTube Music connection — ytmusicapi's
+# OAuth device-code flow (OAUTH_CUSTOM_CLIENT), replacing the
+# borrowed Supabase provider token for imports. Device evidence
+# (v2.2.151): the borrowed token, though fresh, was answered with
+# "Request had insufficient authentication scopes" / HTTP 403 —
+# the Supabase sign-in never grants the scope YouTube's library
+# endpoints demand, so no presentation fix could save that path.
+# The device flow mints a token whose ONLY scope is
+# https://www.googleapis.com/auth/youtube, issued to the app's own
+# OAuth client, and ytmusicapi refreshes it itself thereafter.
+#
+# The OAuth client id/secret below are PLACEHOLDERS in the repo.
+# build-apk.yml replaces them at build time from the repo's
+# YTM_OAUTH_CLIENT_ID / YTM_OAUTH_CLIENT_SECRET GitHub secrets and
+# fails the build if they are missing or a placeholder survives —
+# the same injection pattern Lynxos Retro uses for its Drive
+# client. (For TV / limited-input clients the secret is an
+# install-time value, not a confidential one; it still never
+# appears in the repo or in any log.)
+YTM_OAUTH_CLIENT_ID = "__YTM_OAUTH_CLIENT_ID__"
+YTM_OAUTH_CLIENT_SECRET = "__YTM_OAUTH_CLIENT_SECRET__"
+
+# Where the OAuth token JSON lives. Java sets this once per
+# process from the app's private files dir (YTMusicBridge.
+# ensurePython -> set_storage_dir), so the token sits in storage
+# only this app can read, survives restarts, and is INDEPENDENT of
+# the Supabase session: signing out of the app does not disconnect
+# YouTube Music, and the connection outlives any Supabase token.
+_storage_dir = None
+
+# The connected client, built lazily from the token file and
+# cached; disconnect/connect-success clear it.
+_ytm_oauth = None
+
+# The in-flight device flow: {"device_code", "expires_at"}.
+_pending_flow = None
+
+def set_storage_dir(path):
+    """Called by the Java bridge with the app's files dir."""
+    global _storage_dir
+    if path:
+        _storage_dir = path
+
+def _token_path():
+    if not _storage_dir:
+        return None
+    import os
+    return os.path.join(_storage_dir, "ytm_oauth.json")
+
+def _oauth_configured():
+    """True when the build carries a real OAuth client (the
+    placeholders were replaced at build time)."""
+    return bool(YTM_OAUTH_CLIENT_ID) and not YTM_OAUTH_CLIENT_ID.startswith("__") \
+        and bool(YTM_OAUTH_CLIENT_SECRET) and not YTM_OAUTH_CLIENT_SECRET.startswith("__")
+
+def _oauth_credentials():
+    """The library's own credential handler for the app's client —
+    it owns the device-code request, the token exchange, and
+    refresh (ytmusicapi.auth.oauth.OAuthCredentials)."""
+    from ytmusicapi.auth.oauth import OAuthCredentials
+    return OAuthCredentials(client_id=YTM_OAUTH_CLIENT_ID,
+                            client_secret=YTM_OAUTH_CLIENT_SECRET)
+
+def _token_file_ok():
+    """True when a stored OAuth token with every member the
+    library's OAuth mode requires is on disk."""
+    p = _token_path()
+    if not p:
+        return False
+    try:
+        with open(p, encoding="utf-8") as f:
+            data = json.load(f)
+        return all(data.get(k) for k in
+                   ("access_token", "refresh_token", "scope", "token_type"))
+    except Exception:
+        return False
+
+def ytm_connect_status():
+    """{"connected": bool, "configured": bool} — a purely local
+    check (file presence + shape); no network."""
+    return json.dumps({"connected": _token_file_ok(),
+                       "configured": _oauth_configured()})
+
+def ytm_connect_start():
+    """Step 1 of the device flow: ask Google (through the library's
+    credentials) for a user code. Returns the code and the
+    verification URL for the page to display; the device code
+    itself stays here as the polling handle."""
+    global _pending_flow
+    import time
+    try:
+        if not _oauth_configured():
+            return json.dumps({"status": "error", "error": "not_configured"})
+        if _token_file_ok():
+            return json.dumps({"status": "connected"})
+        code = _oauth_credentials().get_code()
+        _pending_flow = {
+            "device_code": code.get("device_code", ""),
+            "expires_at": time.time() + float(code.get("expires_in", 1800)),
+        }
+        # Same consent URL shape the library's own prompt builds.
+        url = code.get("verification_url", "") + "?user_code=" + code.get("user_code", "")
+        return json.dumps({"status": "code",
+                           "user_code": code.get("user_code", ""),
+                           "verification_url": url,
+                           "expires_in": code.get("expires_in", 1800)})
+    except Exception as e:
+        _stash_import_error("ytm connect start: " + str(e))
+        return json.dumps({"status": "error", "error": str(e)})
+
+def ytm_connect_poll():
+    """Step 2: one poll of the token endpoint for the pending
+    device code. States: pending (keep waiting), connected (token
+    stored), denied, expired, error (real text attached). The page
+    polls this every few seconds while it shows the code."""
+    global _pending_flow, _ytm_oauth
+    import time
+    try:
+        if _token_file_ok():
+            return json.dumps({"status": "connected"})
+        if not _pending_flow:
+            return json.dumps({"status": "none"})
+        if time.time() > _pending_flow["expires_at"]:
+            _pending_flow = None
+            return json.dumps({"status": "expired"})
+        raw = _oauth_credentials().token_from_code(_pending_flow["device_code"])
+        if raw.get("access_token"):
+            # Build the library's RefreshingToken exactly the way
+            # its own prompt_for_token does, then point its local
+            # cache at the token file: the setter writes the file,
+            # and every later refresh rewrites it automatically.
+            from pathlib import Path
+            from ytmusicapi.auth.oauth import RefreshingToken
+            tok = RefreshingToken(
+                credentials=_oauth_credentials(),
+                access_token=raw["access_token"],
+                refresh_token=raw["refresh_token"],
+                scope=raw["scope"],
+                token_type=raw["token_type"],
+                expires_in=raw.get("refresh_token_expires_in", raw["expires_in"]),
+            )
+            tok.update(raw)
+            tok.local_cache = Path(_token_path())
+            _pending_flow = None
+            _ytm_oauth = None
+            _stash_token_event({"event": "connected"})
+            return json.dumps({"status": "connected"})
+        err = raw.get("error") or ""
+        if err == "authorization_pending":
+            return json.dumps({"status": "pending"})
+        if err == "slow_down":
+            return json.dumps({"status": "pending", "slow_down": True})
+        if err == "access_denied":
+            _pending_flow = None
+            _stash_token_event({"event": "connect_denied"})
+            return json.dumps({"status": "denied"})
+        if err == "expired_token":
+            _pending_flow = None
+            return json.dumps({"status": "expired"})
+        if err:
+            detail = err
+            if raw.get("error_description"):
+                detail += ": " + str(raw["error_description"])
+            _stash_import_error("ytm connect poll: " + detail)
+            return json.dumps({"status": "error", "error": detail})
+        _stash_import_error("ytm connect poll: unexpected token response")
+        return json.dumps({"status": "error", "error": "unexpected token response"})
+    except Exception as e:
+        _stash_import_error("ytm connect poll: " + str(e))
+        return json.dumps({"status": "error", "error": str(e)})
+
+def ytm_disconnect():
+    """Forget the connection: delete the token file and drop the
+    cached client and any pending flow."""
+    global _pending_flow, _ytm_oauth
+    import os
+    _pending_flow = None
+    _ytm_oauth = None
+    p = _token_path()
+    if p:
         try:
-            b = json.loads(token_or_bundle)
-            if isinstance(b, dict) and b.get("access"):
-                return {
-                    "access": b.get("access") or "",
-                    "refresh": b.get("refresh") or "",
-                    "sb_refresh": b.get("sb_refresh") or "",
-                    "sb_url": b.get("sb_url") or "",
-                    "sb_anon": b.get("sb_anon") or "",
-                    "age_s": b.get("age_s", -1),
-                }
+            os.remove(p)
         except Exception:
             pass
-    return {"access": token_or_bundle or "", "refresh": "", "sb_refresh": "",
-            "sb_url": "", "sb_anon": "", "age_s": -1}
+    _stash_token_event({"event": "disconnected"})
+    return json.dumps({"status": "disconnected"})
 
-def _refresh_provider_via_supabase(bundle):
-    """Exchange the Supabase session refresh token for a fresh
-    session and return it (dict), or None when the exchange did
-    not produce one. The refreshed session is the only channel
-    that can carry a fresh Google provider token back to the app:
-    when the sign-in asked Google for offline access, Supabase
-    holds the provider refresh token server-side. This function
-    stores nothing — the caller reports the session in the token
-    event and the page persists it."""
-    import urllib.request
-    url = (bundle.get("sb_url") or "") + "/auth/v1/token?grant_type=refresh_token"
-    body = json.dumps({"refresh_token": bundle.get("sb_refresh") or ""}).encode("utf-8")
-    req = urllib.request.Request(url, data=body, method="POST")
-    req.add_header("apikey", bundle.get("sb_anon") or "")
-    req.add_header("Content-Type", "application/json")
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    if isinstance(data, dict) and data.get("access_token"):
-        return data
-    return None
-
-def _get_ytm_authed(bundle):
-    """Create YTMusic with user's OAuth token for personal library access.
-
-    v2.2.150: `bundle` is the parsed token bundle (see
-    _parse_token_bundle). Google's provider access token dies
-    about an hour after sign-in. When the stored one is stale
-    (age >= 50 minutes, or age unknown) and Supabase session
-    material is available, refresh the session through Supabase
-    first and spend the provider token the refreshed session
-    carries. When no refresh material exists yet (a sign-in from
-    before offline access was requested), fall back to the
-    stored token exactly as before. Either way the outcome is
-    recorded for take_token_event() and printed to the log.
-    """
-    from ytmusicapi import YTMusic
-    access = bundle.get("access") or ""
-    try:
-        age_s = float(bundle.get("age_s", -1))
-    except Exception:
-        age_s = -1
-    has_refresh = bool(bundle.get("refresh"))
-    ev = {"event": "token_fresh", "age_s": age_s, "has_provider_refresh": has_refresh}
-    stale = (age_s < 0) or (age_s >= 3000)
-    if stale and bundle.get("sb_refresh") and bundle.get("sb_url"):
-        session = None
-        try:
-            session = _refresh_provider_via_supabase(bundle)
-        except Exception as e:
-            ev = {"event": "refresh_failed", "age_s": age_s,
-                  "has_provider_refresh": has_refresh, "detail": str(e)[:120]}
-        if session is not None:
-            ev = {"event": "refreshed", "age_s": age_s,
-                  "has_provider_refresh": has_refresh or bool(session.get("provider_refresh_token")),
-                  "session": session}
-            if session.get("provider_token"):
-                access = session["provider_token"]
-            else:
-                # The session refreshed but carries no (new)
-                # provider token — the stored one is spent as-is
-                # and the event says so, so the log can prove it.
-                ev["event"] = "refreshed_provider_unchanged"
-    elif stale:
-        # No session material to refresh with — the pre-v2.2.150
-        # behavior, with the reason on the record.
-        ev = {"event": "no_refresh_material", "age_s": age_s,
-              "has_provider_refresh": has_refresh}
-    _stash_token_event(ev)
-    # v2.2.151: hand the token to the CONSTRUCTOR — ytmusicapi's
-    # supported OAUTH_CUSTOM_FULL shape, which sets auth_type at
-    # construction so _check_auth() passes. The old code built an
-    # anonymous client and poked ytm._headers afterwards; 1.12.x
-    # removed that attribute in the 1.11 refactor, so every import
-    # died locally with AttributeError before any request was sent
-    # (and even with the new attribute name, auth_type would have
-    # stayed UNAUTHORIZED and _check_auth() would have raised).
-    return YTMusic(auth={"Authorization": "Bearer " + access})
+def _get_ytm_oauth():
+    """The connected client, built the library's supported OAuth
+    way: the token FILE PATH as `auth` plus the app's credentials.
+    Handing the library the path (not the dict) is what makes its
+    RefreshingToken treat the file as its local cache, so access
+    tokens refresh — and the refreshed values are written back —
+    entirely inside the library, with no app code in the loop.
+    US-steered like the shared anonymous client."""
+    global _ytm_oauth
+    if _ytm_oauth is None:
+        if not _token_file_ok():
+            raise Exception("YouTube Music is not connected")
+        _ytm_oauth = YTMusic(auth=_token_path(),
+                             oauth_credentials=_oauth_credentials(),
+                             language="en", location="US")
+    return _ytm_oauth
 
 def _stash_import_error(text):
     """v2.2.151: attach the raw authed-call error to the pending
@@ -434,10 +538,14 @@ def _stash_import_error(text):
     except Exception:
         pass
 
-def get_ytm_liked(provider_token, limit=100):
-    """Get user's YouTube Music liked songs. Needs YouTube OAuth scope."""
+def get_ytm_liked(limit=100):
+    """Get user's YouTube Music liked songs via the app's own
+    OAuth connection (v2.2.152). When not connected this returns
+    the not-connected error — the page checks the connection
+    first and says "Connect YouTube Music first", so this text is
+    a backstop, and it still lands in the Playback log."""
     try:
-        ytm = _get_ytm_authed(_parse_token_bundle(provider_token))
+        ytm = _get_ytm_oauth()
         songs = ytm.get_liked_songs(limit=limit)
         tracks = []
         for item in songs.get("tracks", [])[:limit]:
@@ -449,10 +557,10 @@ def get_ytm_liked(provider_token, limit=100):
         _stash_import_error(str(e))
         return json.dumps({"error": str(e)})
 
-def get_ytm_playlists(provider_token, limit=50):
-    """Get user's YouTube Music playlists."""
+def get_ytm_playlists(limit=50):
+    """Get user's YouTube Music playlists (OAuth connection)."""
     try:
-        ytm = _get_ytm_authed(_parse_token_bundle(provider_token))
+        ytm = _get_ytm_oauth()
         playlists = ytm.get_library_playlists(limit=limit)
         out = []
         for p in playlists[:limit]:
@@ -468,10 +576,10 @@ def get_ytm_playlists(provider_token, limit=50):
         _stash_import_error(str(e))
         return json.dumps({"error": str(e)})
 
-def get_ytm_history(provider_token):
-    """Get user's YouTube Music history."""
+def get_ytm_history():
+    """Get user's YouTube Music history (OAuth connection)."""
     try:
-        ytm = _get_ytm_authed(_parse_token_bundle(provider_token))
+        ytm = _get_ytm_oauth()
         history = ytm.get_history()
         tracks = []
         for item in history:
