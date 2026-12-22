@@ -623,7 +623,12 @@ def _get_ytm_oauth():
     RefreshingToken treat the file as its local cache, so access
     tokens refresh — and the refreshed values are written back —
     entirely inside the library, with no app code in the loop.
-    US-steered like the shared anonymous client."""
+    US-steered like the shared anonymous client.
+    v2.2.155: the import getters no longer call this — InnerTube
+    is closed to this token (see the Data API note at
+    get_ytm_liked). Retained as the library's supported OAuth
+    client construction; the connect flow's own token handling
+    above does not depend on it."""
     global _ytm_oauth
     if _ytm_oauth is None:
         if not _token_file_ok():
@@ -652,38 +657,216 @@ def _stash_import_error(text):
     except Exception:
         pass
 
-def get_ytm_liked(limit=100):
-    """Get user's YouTube Music liked songs via the app's own
-    OAuth connection (v2.2.152). When not connected this returns
-    the not-connected error — the page checks the connection
-    first and says "Connect YouTube Music first", so this text is
-    a backstop, and it still lands in the Playback log."""
+# ------------------------------------------------------------------
+# v2.2.155: the import spends the connection's token on the
+# official YouTube Data API v3, NOT on InnerTube. Diagnosis
+# (music-v22154-scratch/IMPORT400.md): since 2025-08-29 YouTube's
+# InnerTube API rejects OAuth tokens issued to TV / limited-input
+# clients — the only client type with a device-code grant — on
+# every endpoint, with HTTP 400 "Request contains an invalid
+# argument." The token's only scope IS the Data API scope, the
+# project already has YouTube Data API v3 enabled, and Data API
+# endpoints take a plain Bearer with no client-context binding.
+# The connect flow above is untouched; only these getters changed.
+# Data API v3 has NO watch-history endpoint, so history is out of
+# the import entirely (get_ytm_history below).
+_DATA_API_BASE = "https://www.googleapis.com/youtube/v3"
+
+def _oauth_token():
+    """The stored connection as the library's own RefreshingToken,
+    loaded from the token file with the file as its local cache —
+    the same construction YTMusic itself uses — so an expiring
+    access token refreshes through the app's OAuthCredentials and
+    the refreshed values are written back to the file by the
+    library, exactly as before."""
+    if not _token_file_ok():
+        raise Exception("YouTube Music is not connected")
+    from pathlib import Path
+    from ytmusicapi.auth.oauth import RefreshingToken
+    from ytmusicapi.auth.oauth.token import Token
+    with open(_token_path(), encoding="utf-8") as f:
+        data = json.load(f)
+    kwargs = {k: data[k] for k in Token.members() if k in data}
+    return RefreshingToken(credentials=_oauth_credentials(),
+                           _local_cache=Path(_token_path()), **kwargs)
+
+def _data_error_text(resp):
+    """The server's real error text for a failed Data API call,
+    in the "Server returned HTTP ..." shape the Playback log
+    already carries for this app."""
+    msg = ""
     try:
-        ytm = _get_ytm_oauth()
-        songs = ytm.get_liked_songs(limit=limit)
+        err = (resp.json() or {}).get("error") or {}
+        msg = str(err.get("message") or "")
+    except Exception:
+        msg = ""
+    if not msg:
+        msg = (getattr(resp, "reason", "") or "").strip()
+    return "Server returned HTTP %d: %s" % (resp.status_code, msg or "Unknown error")
+
+def _force_refresh(tok):
+    """One explicit refresh through the library's credentials
+    (the 401 path): exchange the stored refresh token, update the
+    token in place, and write the result back to the token file.
+    Returns the new access token; raises with the server's real
+    text when the refresh itself is refused."""
+    fresh = _oauth_credentials().refresh_token(tok.refresh_token)
+    if not isinstance(fresh, dict) or not fresh.get("access_token"):
+        detail = ""
+        if isinstance(fresh, dict):
+            detail = str(fresh.get("error") or "")
+            if fresh.get("error_description"):
+                detail += ": " + str(fresh["error_description"])
+        raise Exception("token refresh failed" + (": " + detail if detail else ""))
+    tok.update(fresh)
+    tok.store_token()
+    return tok.access_token
+
+def _data_get(tok, path, params):
+    """One Data API v3 GET with the connection's bearer. On a 401
+    the token is refreshed ONCE (via the library) and the call
+    retried ONCE; any other failure — or a second 401 — raises
+    with the server's real error text."""
+    import requests
+    access = tok.access_token
+    refreshed = False
+    while True:
+        resp = requests.get(_DATA_API_BASE + path, params=params,
+                            headers={"Authorization": "Bearer " + access},
+                            timeout=30)
+        if resp.status_code == 401 and not refreshed:
+            refreshed = True
+            access = _force_refresh(tok)
+            continue
+        if resp.status_code != 200:
+            raise Exception(_data_error_text(resp))
+        return resp.json() or {}
+
+def _data_items(tok, path, params, limit):
+    """Page a Data API list endpoint (maxResults=50, pageToken
+    threaded) until it runs out or `limit` items are in hand."""
+    items = []
+    page = None
+    while True:
+        p = dict(params)
+        p["maxResults"] = 50
+        if page:
+            p["pageToken"] = page
+        data = _data_get(tok, path, p)
+        items.extend(data.get("items", []) or [])
+        if limit and len(items) >= limit:
+            break
+        page = data.get("nextPageToken")
+        if not page:
+            break
+    return items
+
+def _data_thumb(thumbs):
+    """Best thumbnail URL from a Data API thumbnails dict
+    (largest first)."""
+    if not isinstance(thumbs, dict):
+        return ""
+    for key in ("maxres", "standard", "high", "medium", "default"):
+        t = thumbs.get(key)
+        if isinstance(t, dict) and t.get("url"):
+            return t["url"]
+    return ""
+
+def _track_from_data_item(item):
+    """Map one Data API playlistItems resource into the bridge's
+    track dict shape (the same keys _track_from_song produces).
+    Items with no video id (deleted/private uploads surface this
+    way) are dropped. Data API playlistItems carries no duration,
+    so "dur" is empty — the page treats it as display-only."""
+    snip = item.get("snippet") or {}
+    cd = item.get("contentDetails") or {}
+    video_id = cd.get("videoId") or (snip.get("resourceId") or {}).get("videoId") or ""
+    if not video_id:
+        return None
+    thumb = _data_thumb(snip.get("thumbnails"))
+    channel = snip.get("videoOwnerChannelTitle") or ""
+    return {
+        "videoId": video_id,
+        "title": snip.get("title", ""),
+        "channel": channel,
+        "ownerChannel": channel,
+        "album": "",
+        "dur": "",
+        "thumb": thumb,
+        "art": thumb,
+    }
+
+def get_ytm_liked(limit=100):
+    """Get the user's liked songs via the official YouTube Data
+    API v3 (v2.2.155), spending the app's own OAuth connection —
+    channels?mine=true gives the channel's likes playlist, and
+    playlistItems pages through it. (This is liked *videos*: the
+    Data API has no music-only likes list, so the list can hold
+    non-music likes the InnerTube "LM" list never showed; the
+    page's own filtering experience applies.) When not connected
+    this returns the not-connected error — the page checks the
+    connection first and says "Connect YouTube Music first", so
+    this text is a backstop, and it still lands in the Playback
+    log via the stash."""
+    try:
+        tok = _oauth_token()
+        chan = _data_get(tok, "/channels", {"mine": "true", "part": "contentDetails"})
+        chan_items = chan.get("items", []) or []
+        likes_id = ""
+        if chan_items:
+            likes_id = ((chan_items[0].get("contentDetails") or {})
+                        .get("relatedPlaylists") or {}).get("likes") or ""
+        if not likes_id:
+            raise Exception("YouTube returned no likes playlist for this channel")
+        items = _data_items(tok, "/playlistItems",
+                            {"playlistId": likes_id, "part": "snippet,contentDetails"},
+                            limit)
         tracks = []
-        for item in songs.get("tracks", [])[:limit]:
-            t = _track_from_song(item)
+        for item in items:
+            t = _track_from_data_item(item)
             if t:
                 tracks.append(t)
+            if limit and len(tracks) >= limit:
+                break
         return json.dumps(tracks)
     except Exception as e:
         _stash_import_error(str(e))
         return json.dumps({"error": str(e)})
 
 def get_ytm_playlists(limit=50):
-    """Get user's YouTube Music playlists (OAuth connection)."""
+    """Get the user's playlists via the Data API (v2.2.155), each
+    WITH its songs: playlists?mine=true (paged, up to `limit`
+    playlists), then playlistItems for each one, so the import
+    actually brings the playlists' contents. The reply keeps the
+    existing playlist dict shape (playlistId/title/thumb/count)
+    and adds "tracks" (track dicts, as in get_ytm_liked). Items
+    per playlist are safety-capped at 1000 so one huge playlist
+    cannot run the import (and the API quota) away."""
     try:
-        ytm = _get_ytm_oauth()
-        playlists = ytm.get_library_playlists(limit=limit)
+        tok = _oauth_token()
+        pls = _data_items(tok, "/playlists",
+                          {"mine": "true", "part": "snippet,contentDetails"},
+                          limit)
         out = []
-        for p in playlists[:limit]:
-            thumbs = p.get("thumbnails", [])
+        for p in pls[:limit]:
+            snip = p.get("snippet") or {}
+            cd = p.get("contentDetails") or {}
+            pid = p.get("id", "")
+            tracks = []
+            if pid:
+                items = _data_items(tok, "/playlistItems",
+                                    {"playlistId": pid, "part": "snippet,contentDetails"},
+                                    1000)
+                for item in items:
+                    t = _track_from_data_item(item)
+                    if t:
+                        tracks.append(t)
             out.append({
-                "playlistId": p.get("playlistId", ""),
-                "title": p.get("title", ""),
-                "thumb": thumbs[-1].get("url", "") if thumbs else "",
-                "count": p.get("count", ""),
+                "playlistId": pid,
+                "title": snip.get("title", ""),
+                "thumb": _data_thumb(snip.get("thumbnails")),
+                "count": cd.get("itemCount", ""),
+                "tracks": tracks,
             })
         return json.dumps(out)
     except Exception as e:
@@ -691,16 +874,18 @@ def get_ytm_playlists(limit=50):
         return json.dumps({"error": str(e)})
 
 def get_ytm_history():
-    """Get user's YouTube Music history (OAuth connection)."""
+    """Watch history is NOT part of the import anymore (v2.2.155):
+    the official Data API has no watch-history endpoint, and the
+    InnerTube path it used to take is closed to this token (see
+    the note above). Kept as a bridge function so the Java method
+    that calls it stays harmless: not connected reports the
+    not-connected error as before; connected returns a clean
+    empty list and makes no request. The page no longer calls
+    this at all."""
     try:
-        ytm = _get_ytm_oauth()
-        history = ytm.get_history()
-        tracks = []
-        for item in history:
-            t = _track_from_song(item)
-            if t:
-                tracks.append(t)
-        return json.dumps(tracks)
+        if not _token_file_ok():
+            raise Exception("YouTube Music is not connected")
+        return json.dumps([])
     except Exception as e:
         _stash_import_error(str(e))
         return json.dumps({"error": str(e)})
