@@ -12,7 +12,14 @@ _ytm = None
 def _get_ytm():
     global _ytm
     if _ytm is None:
-        _ytm = YTMusic()
+        # v2.2.151: steer the shared client to the US. It used to be
+        # YTMusic() with no location, so no request ever carried a
+        # `gl` and YouTube served its server-side guess — the root of
+        # the new-releases feed skewing non-US. Every surface that
+        # uses this client (search, radio, albums, artists, charts,
+        # new releases) is a US user's surface, so the steering is
+        # global rather than per-call.
+        _ytm = YTMusic(language="en", location="US")
     return _ytm
 
 def _track_from_song(item):
@@ -398,9 +405,34 @@ def _get_ytm_authed(bundle):
         ev = {"event": "no_refresh_material", "age_s": age_s,
               "has_provider_refresh": has_refresh}
     _stash_token_event(ev)
-    ytm = YTMusic()
-    ytm._headers["Authorization"] = "Bearer " + access
-    return ytm
+    # v2.2.151: hand the token to the CONSTRUCTOR — ytmusicapi's
+    # supported OAUTH_CUSTOM_FULL shape, which sets auth_type at
+    # construction so _check_auth() passes. The old code built an
+    # anonymous client and poked ytm._headers afterwards; 1.12.x
+    # removed that attribute in the 1.11 refactor, so every import
+    # died locally with AttributeError before any request was sent
+    # (and even with the new attribute name, auth_type would have
+    # stayed UNAUTHORIZED and _check_auth() would have raised).
+    return YTMusic(auth={"Authorization": "Bearer " + access})
+
+def _stash_import_error(text):
+    """v2.2.151: attach the raw authed-call error to the pending
+    token event, so the page's existing drain (take_token_event ->
+    diagEvent) writes the REAL exception text into the Playback
+    log. Until now the bridge's error string was mapped by the
+    page into one of three canned lines and the original was
+    discarded — an AttributeError in the bridge read on screen as
+    "check your connection"."""
+    global _last_token_event
+    text = str(text or "")[:300]
+    if isinstance(_last_token_event, dict):
+        _last_token_event["import_error"] = text
+    else:
+        _last_token_event = {"event": "", "import_error": text}
+    try:
+        print("ytm-import-error: " + text)
+    except Exception:
+        pass
 
 def get_ytm_liked(provider_token, limit=100):
     """Get user's YouTube Music liked songs. Needs YouTube OAuth scope."""
@@ -414,6 +446,7 @@ def get_ytm_liked(provider_token, limit=100):
                 tracks.append(t)
         return json.dumps(tracks)
     except Exception as e:
+        _stash_import_error(str(e))
         return json.dumps({"error": str(e)})
 
 def get_ytm_playlists(provider_token, limit=50):
@@ -432,6 +465,7 @@ def get_ytm_playlists(provider_token, limit=50):
             })
         return json.dumps(out)
     except Exception as e:
+        _stash_import_error(str(e))
         return json.dumps({"error": str(e)})
 
 def get_ytm_history(provider_token):
@@ -446,6 +480,7 @@ def get_ytm_history(provider_token):
                 tracks.append(t)
         return json.dumps(tracks)
     except Exception as e:
+        _stash_import_error(str(e))
         return json.dumps({"error": str(e)})
 
 def get_charts(country="US", limit=50):
@@ -694,6 +729,136 @@ def get_album_info(browse_id):
     except Exception as e:
         return json.dumps({"error": str(e)})
 
+def _nr_item(item, require_mpre=True):
+    """Convert one raw feed item (explore / home-row / search shape)
+    to the typed new-releases dict, or None when it can't be used."""
+    browse_id = item.get("browseId", "") or ""
+    if not browse_id:
+        return None
+    if require_mpre and not browse_id.startswith("MPRE"):
+        return None
+    thumbnails = item.get("thumbnails", []) or []
+    thumb_url = thumbnails[-1].get("url", "") if thumbnails else ""
+    artists = item.get("artists", []) or []
+    artist_name = ""
+    if artists and isinstance(artists[0], dict):
+        artist_name = artists[0].get("name", "") or ""
+    rtype = (item.get("type") or "").lower()
+    kind = "single" if rtype == "single" else ("ep" if rtype == "ep" else "album")
+    return {
+        "browseId": browse_id,
+        "title": item.get("title", "") or "",
+        "artist": artist_name,
+        "year": str(item.get("year", "") or ""),
+        "thumb": thumb_url,
+        "explicit": bool(item.get("isExplicit", False)),
+        "kind": kind,
+    }
+
+# v2.2.151: new-releases paging session. get_new_releases() (the
+# shelves' entry point) starts or continues a session keyed by the
+# english_only flag and returns the accumulated list's first
+# `limit` items; get_new_releases_more() — driven by the See All
+# screen as the reader scrolls — returns the next batch beyond the
+# `have` items the page already holds. Sources, in order:
+#   stage 1: the Explore page's dedicated new-releases section
+#     (get_explore's FEmusic_new_releases_albums) — YouTube's real
+#     new-releases surface, US-shaped by the steered client — plus
+#     the home feed's new-release rows;
+#   stage 2: deeper home rows. get_home() walks YouTube's own
+#     sectionList continuations internally as its row limit rises,
+#     so each call can surface new-release rows the last one didn't
+#     reach. Two consecutive calls that add nothing (or a 60-row
+#     walk) end the stage;
+#   stage 3: the three legacy global searches, DEMOTED to a
+#     last-resort filler — they cannot be region-steered and used
+#     to be ~90% of the list, which (with the Latin-script filter
+#     passing Spanish by design) is what skewed the feed.
+# Everything is deduped by browseId across the whole session, and
+# the english_only Latin-script filter is applied before an item
+# counts toward any target, exactly as before (v2.2.97/99).
+_nr = None
+
+def _nr_new_session(english_only):
+    return {"english_only": bool(english_only), "items": [], "seen": set(),
+            "home_limit": 0, "home_dry": 0, "stage": 1, "done": False}
+
+def _nr_session(english_only):
+    global _nr
+    if _nr is None or _nr["english_only"] != bool(english_only):
+        _nr = _nr_new_session(english_only)
+    return _nr
+
+def _nr_add(st, item, require_mpre=True):
+    conv = _nr_item(item, require_mpre=require_mpre)
+    if conv is None:
+        return False
+    if conv["browseId"] in st["seen"]:
+        return False
+    if st["english_only"] and not _is_latin_item(conv["title"], conv["artist"]):
+        return False
+    st["seen"].add(conv["browseId"])
+    st["items"].append(conv)
+    return True
+
+def _nr_from_explore(st, ytm):
+    try:
+        explore = ytm.get_explore() or {}
+        for item in explore.get("new_releases", []) or []:
+            _nr_add(st, item)
+    except Exception:
+        pass
+
+def _nr_from_home(st, ytm):
+    try:
+        home = ytm.get_home(limit=st["home_limit"]) or []
+        for s in home:
+            t = (s.get("title") or "").lower()
+            if "new release" not in t:
+                continue
+            for item in s.get("contents", []) or []:
+                _nr_add(st, item)
+    except Exception:
+        pass
+
+def _nr_from_search(st, ytm):
+    import datetime
+    year = datetime.datetime.now().year
+    for query in ["new album %s" % year, "new releases %s" % year, "new music"]:
+        try:
+            results = ytm.search(query, filter="albums", limit=60)
+            for item in results or []:
+                conv = _nr_add(st, item, require_mpre=False)
+                # The pre-v2.2.151 top-up labelled every hit an
+                # album regardless of the feed's own type field.
+                if conv:
+                    st["items"][-1]["kind"] = "album"
+        except Exception:
+            continue
+
+def _nr_fill(st, ytm, target_total):
+    """Fetch until the session holds target_total items or the
+    sources run dry (st["done"])."""
+    while len(st["items"]) < target_total and not st["done"]:
+        before = len(st["items"])
+        if st["stage"] == 1:
+            _nr_from_explore(st, ytm)
+            st["home_limit"] = 10
+            _nr_from_home(st, ytm)
+            st["stage"] = 2
+        elif st["stage"] == 2:
+            st["home_limit"] += 10
+            _nr_from_home(st, ytm)
+            if len(st["items"]) == before:
+                st["home_dry"] += 1
+            else:
+                st["home_dry"] = 0
+            if st["home_dry"] >= 2 or st["home_limit"] > 60:
+                st["stage"] = 3
+        else:
+            _nr_from_search(st, ytm)
+            st["done"] = True
+
 def get_new_releases(limit=50, english_only=True):
     """Get new album/single releases. Returns JSON array of typed items.
     v2.2.82: was ytm.search("new album <year>") which is relevance-ranked, not
@@ -709,87 +874,41 @@ def get_new_releases(limit=50, english_only=True):
     only for New releases & Top singles", default ON). When False, the
     Latin-script filter below is skipped entirely and items count
     toward TARGET exactly as they did before the filter existed.
-    Callers that pass nothing keep the filtered behavior."""
+    Callers that pass nothing keep the filtered behavior.
+    v2.2.151: the primary source is now get_explore()'s dedicated
+    FEmusic_new_releases_albums section on the US-steered client,
+    and depth comes from the paging session above (home-feed
+    continuations, then the old searches as a last-resort filler)
+    instead of the searches being the list. The return contract is
+    unchanged: the first `limit` items of the accumulated list."""
     TARGET = limit or 50
     try:
         ytm = _get_ytm()
-        items = []
-        seen = set()
+        st = _nr_session(english_only)
+        _nr_fill(st, ytm, TARGET)
+        return json.dumps(st["items"][:TARGET])
+    except Exception as e:
+        return json.dumps({"error": str(e)})
+
+def get_new_releases_more(english_only=True, have=0):
+    """v2.2.151: the See All screen's next batch. `have` is how many
+    album items the page already holds; returns up to 40 more plus
+    the session total and whether the feed is exhausted. The page
+    dedupes by browseId as well, so a bridge restart (fresh session)
+    can never duplicate cards on screen."""
+    try:
+        ytm = _get_ytm()
+        st = _nr_session(english_only)
         try:
-            home = ytm.get_home(limit=10) or []
-            section = None
-            for s in home:
-                t = (s.get("title") or "").lower()
-                if "new release" in t:
-                    section = s
-                    break
-            if section:
-                for item in section.get("contents", []):
-                    browse_id = item.get("browseId", "") or ""
-                    if not browse_id.startswith("MPRE") or browse_id in seen:
-                        continue
-                    thumbnails = item.get("thumbnails", [])
-                    thumb_url = thumbnails[-1].get("url", "") if thumbnails else ""
-                    artists = item.get("artists", [])
-                    artist_name = artists[0].get("name", "") if artists else ""
-                    # v2.2.97: English-only filter (Latin-script title + artist).
-                    # v2.2.99: skipped when the Settings toggle is off.
-                    if english_only and not _is_latin_item(item.get("title", ""), artist_name):
-                        continue
-                    seen.add(browse_id)
-                    rtype = (item.get("type") or "").lower()
-                    kind = "single" if rtype == "single" else ("ep" if rtype == "ep" else "album")
-                    items.append({
-                        "browseId": browse_id,
-                        "title": item.get("title", ""),
-                        "artist": artist_name,
-                        "year": str(item.get("year", "") or ""),
-                        "thumb": thumb_url,
-                        "explicit": bool(item.get("isExplicit", False)),
-                        "kind": kind,
-                    })
+            have = int(have)
         except Exception:
-            pass
-        # Top-up: search-based queries for depth (curated items stay first).
-        if len(items) < TARGET:
-            import datetime
-            year = datetime.datetime.now().year
-            for query in ["new album %s" % year, "new releases %s" % year, "new music"]:
-                try:
-                    # v2.2.97: wider net (60/query) so the list still fills to
-                    # TARGET after the English-only filter drops items.
-                    results = ytm.search(query, filter="albums", limit=60)
-                    for item in results:
-                        browse_id = item.get("browseId", "") or ""
-                        if not browse_id or browse_id in seen:
-                            continue
-                        thumbnails = item.get("thumbnails", [])
-                        thumb_url = thumbnails[-1].get("url", "") if thumbnails else ""
-                        artists = item.get("artists", [])
-                        artist_name = artists[0].get("name", "") if artists else ""
-                        # v2.2.97: English-only filter — applied BEFORE the
-                        # item counts toward TARGET, so topping up continues
-                        # with later results instead of the list going short.
-                        # v2.2.99: skipped when the Settings toggle is off.
-                        if english_only and not _is_latin_item(item.get("title", ""), artist_name):
-                            continue
-                        seen.add(browse_id)
-                        items.append({
-                            "browseId": browse_id,
-                            "title": item.get("title", ""),
-                            "artist": artist_name,
-                            "year": str(item.get("year", "") or ""),
-                            "thumb": thumb_url,
-                            "explicit": False,
-                            "kind": "album",
-                        })
-                        if len(items) >= TARGET:
-                            break
-                except Exception:
-                    continue
-                if len(items) >= TARGET:
-                    break
-        return json.dumps(items[:TARGET])
+            have = 0
+        if have < 0:
+            have = 0
+        _nr_fill(st, ytm, have + 40)
+        batch = st["items"][have:have + 40]
+        done = bool(st["done"]) and (have + len(batch) >= len(st["items"]))
+        return json.dumps({"items": batch, "total": len(st["items"]), "done": done})
     except Exception as e:
         return json.dumps({"error": str(e)})
 
