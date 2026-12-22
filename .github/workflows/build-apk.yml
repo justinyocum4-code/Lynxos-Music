@@ -356,10 +356,11 @@ jobs:
                  its boot code finishes (the first-render signal) and again
                  whenever it answers a native resume ping (window.lmPagePing).
                  The watchdogs in this file rebuild the WebView when a signal
-                 that should have arrived doesn't; rebuilds are bounded per
-                 process so a genuinely broken environment can't loop. */
+                 that should have arrived doesn't; rebuilds are rate-limited
+                 (~20 s apart, no lifetime cap — see rebuildWebView) so a
+                 genuinely broken environment can't spin. */
               private volatile long pageAliveAtMs = 0;
-              private volatile int windowRebuilds = 0;
+              private volatile long lastWindowRebuildMs = 0;
               private volatile boolean windowRebuilding = false;
               private int watchdogGen = 0;
               private boolean wasPaused = false;
@@ -1562,17 +1563,30 @@ jobs:
 
               /* v2.2.153: tear down the current WebView and build a fresh
                  one through the same construction onCreate uses, then load
-                 the page exactly the way the initial load does. Bounded at
-                 2 rebuilds per process lifetime and never re-entrant;
-                 every rebuild — and every skip — is written to the Playback
+                 the page exactly the way the initial load does.
+                 v2.2.154: the bound is a RATE, not a lifetime — at most one
+                 rebuild per ~20 s, and no per-process cap. The v2.2.153 cap
+                 of 2 per process ran out mid-episode on Justin's phone:
+                 Android kept killing the renderer while the app sat
+                 backgrounded on the approval page (Playback log, Dec 22:
+                 rebuilds at 17:04:48 and 17:04:49, the cap refusing at
+                 17:04:51, the watchdog still finding no first render at
+                 17:04:55 and 17:06:27), so recovery has to be able to keep
+                 trying for as long as the kills keep coming — spaced,
+                 never spinning. Never re-entrant; every rebuild — and
+                 every skip, with its reason — is written to the Playback
                  log. Main thread only (every caller is: the WebViewClient
                  callback, the watchdog runnables, onResume). */
               private void rebuildWebView(final String reason) {
                   if (windowRebuilding) return;
-                  if (windowRebuilds >= 2) {
-                      diagWindow("window rebuild skipped (limit reached): " + reason);
+                  long nowMs = android.os.SystemClock.uptimeMillis();
+                  if (lastWindowRebuildMs != 0 && nowMs - lastWindowRebuildMs < 20000) {
+                      diagWindow("window rebuild skipped (rate limit): " + reason);
                       return;
                   }
+                  /* Stamp before building, so even a rebuild that itself
+                     fails spaces the next attempt out. */
+                  lastWindowRebuildMs = nowMs;
                   windowRebuilding = true;
                   try {
                       /* The old bridge instance's karaoke TTS belongs to the
@@ -1589,7 +1603,6 @@ jobs:
                           try { old.destroy(); } catch (Exception ignored) {}
                       }
                       fresh.loadDataWithBaseURL(BASE_URL, readAsset("www/index.html"), "text/html", "UTF-8", null);
-                      windowRebuilds++;
                       diagWindow("window rebuilt: " + reason);
                       armFirstRenderWatchdog();
                       /* A sign-in callback that never reached the old page
