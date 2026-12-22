@@ -794,6 +794,32 @@ jobs:
                       try { t.join(30000); } catch (Exception e) {}
                       return result[0];
                   }
+                  /* v2.2.150: drain the token event the Python bridge
+                     recorded during the last authed call (see
+                     ytm_bridge.take_token_event). The page persists
+                     any rotated session tokens from it and logs the
+                     transition. Pure pass-through, same pattern as
+                     the other YTM bridge methods. */
+                  @JavascriptInterface public String takeTokenEvent() {
+                      final String[] result = new String[1];
+                      result[0] = "";
+                      Thread t = new Thread(new Runnable() {
+                          @Override public void run() {
+                              try {
+                                  ensurePython();
+                                  if (ytmModule != null) {
+                                      PyObject r = ytmModule.callAttr("take_token_event");
+                                      result[0] = r.toString();
+                                  }
+                              } catch (Exception e) {
+                                  android.util.Log.e("LynxosYTM", "takeTokenEvent failed", e);
+                              }
+                          }
+                      });
+                      t.start();
+                      try { t.join(30000); } catch (Exception e) {}
+                      return result[0];
+                  }
                   @JavascriptInterface public String getSong(final String videoId) {
                       final String[] result = new String[1];
                       result[0] = "{}";
@@ -2812,21 +2838,32 @@ jobs:
                   }
               }
 
-              /* The next four indices after the current track, walking
+              /* The next `limit` indices after the current track, walking
                  the same repeat-aware effective-next step the preload
                  window uses (repeat-one returns -1, so the walk — and
                  play-chain banking — is suppressed exactly like the
                  window; repeat-all wraps and the seen-set stops the
                  walk from revisiting the current track on short
-                 queues). */
-              private java.util.List<Integer> bankWalk() {
+                 queues).
+                 v2.2.150: two depths — HEADS walk +1..+8, FILLS stay
+                 +1..+4. A head is 512 KB and is all a boundary (or a
+                 skip, or a double-skip) needs to start instantly
+                 from disk; the old 4-deep head walk left later
+                 boundaries to pay the 2.5 s start gate over a
+                 slow-starting stream whenever the writer had fallen
+                 behind (Justin's ~2 s pause after five or six
+                 songs). Fills stay shallow on purpose: a fill is
+                 ~2 minutes of pipe at session bitrates, and widening
+                 fills would starve the heads that actually gate
+                 track starts. No LoadControl or buffer value changes. */
+              private java.util.List<Integer> bankWalk(int limit) {
                   java.util.List<Integer> walk = new ArrayList<>();
                   try {
                       if (currentIndex < 0 || currentIndex >= queue.size()) return walk;
                       java.util.Set<Integer> seen = new java.util.HashSet<>();
                       seen.add(currentIndex);
                       int n = currentIndex;
-                      for (int i = 0; i < 4; i++) {
+                      for (int i = 0; i < limit; i++) {
                           n = effectiveNextIndex(n);
                           if (n < 0 || seen.contains(n)) break;
                           seen.add(n);
@@ -2837,8 +2874,8 @@ jobs:
               }
 
               /* The freshest work item, or null when there is nothing
-                 to do. Order: play-chain HEADS (+1..+4), play-chain
-                 FILLS (+1..+4), browse HEADS (tracks 1-4), browse FILLS
+                 to do. Order: play-chain HEADS (+1..+8, v2.2.150),
+                 play-chain FILLS (+1..+4), browse HEADS (tracks 1-4), browse FILLS
                  (tracks 1-2 only). An item is skipped when its track
                  already satisfies it or failed (in either set) earlier
                  this pass — a track whose head failed this pass waits
@@ -2856,15 +2893,16 @@ jobs:
                   if (headBankOwner.get() >= 0) return null;
                   long ep = bankEpoch.get();
                   try {
-                      java.util.List<Integer> walk = bankWalk();
-                      for (int k = 0; k < walk.size(); k++) {
-                          int idx = walk.get(k);
+                      java.util.List<Integer> headWalk = bankWalk(8);
+                      for (int k = 0; k < headWalk.size(); k++) {
+                          int idx = headWalk.get(k);
                           Track tr = queue.get(idx);
                           if (tr == null || tr.videoId == null || tr.videoId.isEmpty()) continue;
                           if (failedHeads.contains(tr.videoId) || failedFills.contains(tr.videoId)) continue;
                           if (isHeadBanked(tr.videoId)) continue;
                           return new BankTarget(idx, tr.videoId, tr.title, tr.channel, false, ep, true);
                       }
+                      java.util.List<Integer> walk = bankWalk(4);
                       for (int k = 0; k < walk.size(); k++) {
                           int idx = walk.get(k);
                           Track tr = queue.get(idx);
@@ -2920,7 +2958,13 @@ jobs:
                  there). The progress listener re-checks on every callback,
                  so if the buffer falls under 10 s mid-download the yield
                  re-engages and the writer cancels — spans persist, so
-                 nothing is lost. */
+                 nothing is lost.
+                 v2.2.150: the exception extends to the +2 head — with
+                 the head walk widened to +8, the +2 head is the one a
+                 double-skip lands on, and a 512 KB head download at
+                 >= 10 s of buffered-ahead costs the player as little
+                 as the +1 head did. The 25 s rule itself is unchanged:
+                 below 10 s buffered-ahead the player owns the pipe. */
               private boolean bankYieldNowFor(final BankTarget t) {
                   /* v2.2.114: a play resolve in flight yields regardless
                      of the buffer state — the shared resolveExec pool is
@@ -2928,7 +2972,9 @@ jobs:
                   if (playResolveInFlight.get() > 0) return true;
                   if (t != null && t.head && !t.browse) {
                       try {
-                          if (t.idx == effectiveNextIndex(currentIndex) && bankPlayerWants && bankBufferedAheadMs >= 10000) return false;
+                          int n1 = effectiveNextIndex(currentIndex);
+                          int n2 = (n1 >= 0) ? effectiveNextIndex(n1) : -1;
+                          if ((t.idx == n1 || t.idx == n2) && bankPlayerWants && bankBufferedAheadMs >= 10000) return false;
                       } catch (Exception ignored) {}
                   }
                   /* The player gets the pipe to itself while it is trying
@@ -4619,6 +4665,28 @@ jobs:
                   /* v2.2.99: a pending retry-seek belongs to one index only;
                      any other play supersedes and discards it. */
                   if (pendingSeekIndex >= 0 && pendingSeekIndex != i) { pendingSeekIndex = -1; pendingSeekMs = 0; }
+                  /* v2.2.150: the pre-command index, captured before
+                     currentIndex moves — the adopt-current guard in
+                     the landing runnable compares against it. */
+                  final int prevIndex = currentIndex;
+                  /* v2.2.150: silence-first on commanded plays. A
+                     user-commanded play of a DIFFERENT track pauses
+                     the outgoing track NOW, at command entry, before
+                     the resolve below runs. The old flow resolved
+                     first and only switched when the new item
+                     landed, so the song being skipped kept playing
+                     for the whole resolve window — a split second
+                     when the target was ready, seconds when it was
+                     not (Justin's skip blip; the audible head of the
+                     skip latency). Advance-originated plays
+                     (fromAdvance) are exempt: their outgoing track
+                     has already ended, there is nothing to silence.
+                     Every landing path calls play() when the new
+                     item lands, so no flow needs a matching resume. */
+                  if (!fromAdvance && i != prevIndex) {
+                      try { if (player.getPlayWhenReady()) player.pause(); } catch (Exception ignored) {}
+                      diag("silence-first idx=" + i + " prev=" + prevIndex);
+                  }
                   currentIndex = i;
                   /* v2.2.129: a track start opens a new stall episode. */
                   stallTrackIndex = i;
@@ -4883,11 +4951,25 @@ jobs:
                                          auto-advance path uses. A pending retry-seek
                                          excludes it (a retry resumes from a fresh
                                          item, as in skip-adopt). On any doubt the
-                                         untouched cold path below owns the play. */
+                                         untouched cold path below owns the play.
+                                         v2.2.150: the target must also be the
+                                         track that was current BEFORE this
+                                         command (wantIndex == prevIndex,
+                                         captured at playAtInternal entry).
+                                         URL identity alone could pass for a
+                                         skip whose target shares the loaded
+                                         song's id (the same song twice in a
+                                         queue), and the adopt then restarted
+                                         the very song being skipped away
+                                         from. A skip always names a different
+                                         index than the pre-command one, so
+                                         it can no longer be reinterpreted as
+                                         a replay of the loaded item. */
                                       curAdopted = false;
                                       if (!skipAdopted) {
                                           try {
                                               if (pendingSeekIndex != wantIndex
+                                                      && wantIndex == prevIndex
                                                       && player.getCurrentMediaItemIndex() == 0
                                                       && player.getMediaItemCount() >= 1
                                                       && player.getPlaybackState() != Player.STATE_ENDED
