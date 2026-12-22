@@ -616,7 +616,7 @@
 <!-- v2.2.89: TV-visible toast (say() shows it on TV; phones never see it). -->
 <div id="tvToast" hidden></div>
 <div id="ytplayer" aria-hidden="true"></div>
-<header class="topbar"><button class="iconbtn gold" id="tvMenuBtn" aria-label="Open menu" onclick="openTvMenu()">☰ Menu</button><span class="logo">🎵 Lynxos Music</span><small>v2.2.150</small><button class="iconbtn" id="homeSearchBtn" aria-label="Search music" style="margin-left:auto">🔍</button><button class="iconbtn gold" id="accountBtn" aria-label="Account" onclick="openAccount()"><svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 12c2.7 0 5-2.3 5-5s-2.3-5-5-5-5 2.3-5 5 2.3 5 5 5zm0 2c-3.3 0-10 1.7-10 5v3h20v-3c0-3.3-6.7-5-10-5z"/></svg></button><button class="iconbtn gold" id="topbarSettingsBtn" aria-label="Open settings">⚙️</button></header>
+<header class="topbar"><button class="iconbtn gold" id="tvMenuBtn" aria-label="Open menu" onclick="openTvMenu()">☰ Menu</button><span class="logo">🎵 Lynxos Music</span><small>v2.2.151</small><button class="iconbtn" id="homeSearchBtn" aria-label="Search music" style="margin-left:auto">🔍</button><button class="iconbtn gold" id="accountBtn" aria-label="Account" onclick="openAccount()"><svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 12c2.7 0 5-2.3 5-5s-2.3-5-5-5-5 2.3-5 5 2.3 5 5 5zm0 2c-3.3 0-10 1.7-10 5v3h20v-3c0-3.3-6.7-5-10-5z"/></svg></button><button class="iconbtn gold" id="topbarSettingsBtn" aria-label="Open settings">⚙️</button></header>
 <main>
   <section id="homeView" role="tabpanel" aria-labelledby="tab-home">
     <!-- v2.2.67: YouTube Music-style home - genre chips -->
@@ -817,7 +817,7 @@
     </div>
     <div class="card" id="settingsAboutCard" tabindex="0" aria-label="About">
       <h3>About</h3>
-      <p class="hint">Lynxos Music v2.2.150. Plays through the app's built-in player — strictly music, no interviews or talk videos — and keeps playing with the screen off. Home has your mixes and new releases from your favorite artists, Explore has genre stations, and your Library keeps songs, albums, playlists, and artists separate. Any album page has a Save album button, and every Home row has a See all button for a full vertical list. The YouTube Music button sends a song to your YouTube Music app.</p>
+      <p class="hint">Lynxos Music v2.2.151. Plays through the app's built-in player — strictly music, no interviews or talk videos — and keeps playing with the screen off. Home has your mixes and new releases from your favorite artists, Explore has genre stations, and your Library keeps songs, albums, playlists, and artists separate. Any album page has a Save album button, and every Home row has a See all button for a full vertical list. The YouTube Music button sends a song to your YouTube Music app.</p>
     </div>
   </section>
 </main>
@@ -1789,6 +1789,12 @@ window.lmNativeEnded = function(){
 /* ================= tabs ================= */
 var TABS = [["tab-home","homeView","Home"],["tab-explore","exploreView","Explore"],["tab-library","libraryView","Library"]];
 function showTab(name){
+  /* v2.2.151: an unknown name used to hide EVERY view and render
+     nothing — that was the blank screen after opening an album
+     from a See All grid, whose return target is the pseudo-tab
+     "seeall". Any name that isn't a real tab now lands on Home
+     instead of on nothing. */
+  if(name !== "home" && name !== "explore" && name !== "library") name = "home";
   /* v2.2.142: the TV side menu can pick a tab from the QR sign-in
      screen — release the QR-screen chrome lock (no-op otherwise). */
   try { tvLinkScreenOff(); } catch(e){}
@@ -7356,19 +7362,118 @@ function openAlbumById(id, title, artist, art){
   }
 }
 /* v2.2.82: "Albums & singles" — one combined 2-column grid per his screenshot. */
-function openAlbumsSinglesSeeAll(items){
+/* v2.2.151: one card's markup for the combined grid — shared by the
+   first render and by batches appended while scrolling, so an
+   appended card is indistinguishable from an initial one. */
+function asCardHtml(x, i){
+  var sub = releaseKindLabel(x.kind) + " • " + x.artist;
+  return "<button class='asCard' data-asidx='" + i + "' aria-label='" + esc(x.name) + ", " + esc(sub) + "'>" +
+    (x.art ? "<img src='" + esc(x.art) + "' alt=''>" : "") +
+    "<div class='an'>" + (x.explicit ? "<span class='explicitBadge' aria-label='Explicit'>E</span> " : "") + esc(x.name) + "</div>" +
+    "<div class='aa'>" + esc(sub) + "</div></button>";
+}
+/* Bind every not-yet-bound card under root (data-asbound marks the
+   ones already wired, so appended batches bind only themselves). */
+function bindAsCards(root, items){
+  root.querySelectorAll("[data-asidx]").forEach(function(b){
+    if(b.getAttribute("data-asbound") === "1") return;
+    b.setAttribute("data-asbound", "1");
+    b.addEventListener("click", function(){
+      var x = items[parseInt(b.getAttribute("data-asidx"), 10)];
+      if(!x) return;
+      if(x.videoId && !x.id){
+        playVideo({ videoId: x.videoId, title: x.name, channel: x.artist, thumb: x.art, art: x.art,
+          resolveQuery: x.artist + " " + x.name + " official audio",
+          fallbackQuery: x.artist + " " + x.name }, [{ videoId: x.videoId }], 0, true);
+      } else if(x.id){
+        openAlbumById(x.id, x.name, x.artist, x.art);
+      } else if(x.resolveQuery){
+        /* v2.2.82: singles from the Home shelf are playable tracks, not albums. */
+        var tr = { videoId: "", title: x.name, channel: x.artist, thumb: x.art, art: x.art,
+          resolveQuery: x.resolveQuery, fallbackQuery: x.fallbackQuery || (x.artist + " " + x.name) };
+        playVideo(tr, [tr], 0, true);
+      }
+    });
+  });
+}
+/* v2.2.151: endless See All for the new-releases grids. While a
+   pager is armed (state.seeAllPager) and the reader nears the
+   bottom of the page, the pager's load() pulls the next batch and
+   appends it. The standing rule for new singles/albums is
+   "endless and uncapped, like YouTube Music" — until now every
+   See All re-rendered the fixed first fetch and nothing more. */
+function seeAllNearBottom(){
+  var doc = document.documentElement;
+  var y = window.scrollY || doc.scrollTop || document.body.scrollTop || 0;
+  var h = doc.scrollHeight || document.body.scrollHeight || 0;
+  var vh = window.innerHeight || doc.clientHeight || 0;
+  return (h - (y + vh)) < 1400;
+}
+function seeAllMaybeLoad(){
+  var p = state.seeAllPager;
+  if(!p || p.busy || p.done) return;
+  var v = $("seeAllView");
+  if(!v || v.hidden) return;
+  if(!seeAllNearBottom()) return;
+  p.busy = true;
+  var added = 0;
+  try {
+    var r = p.load() || {};
+    added = r.added || 0;
+    if(r.done || !added) p.done = true;
+  } catch(e){ p.done = true; }
+  p.busy = false;
+  /* A short page (big screen, slow image loads) can still end near
+     the bottom after a batch — keep filling, with a chain cap so a
+     misbehaving feed can't spin here forever. */
+  p.chain = (p.chain || 0) + 1;
+  if(!p.done && added && p.chain < 8) setTimeout(seeAllMaybeLoad, 30);
+}
+window.addEventListener("scroll", function(){ seeAllMaybeLoad(); }, { passive: true });
+/* v2.2.151: the new-releases album pager. `items` is the cache
+   array the grid was built from (allReleasesCache or
+   exploreNewCache) — batches are pushed into it, so the cache IS
+   the full list and the shelf slices never cap what See All can
+   show. Singles already in the array are not counted: the bridge
+   session counts album items only. Page-side dedupe by id guards
+   against a restarted bridge session re-serving early items. */
+function armNewReleasesPager(grid, items){
+  state.seeAllPager = {
+    busy: false, done: false, chain: 0,
+    load: function(){
+      if(typeof LynxosYTM === "undefined" || !LynxosYTM.getNewReleasesMore) return { added: 0, done: true };
+      var have = 0;
+      items.forEach(function(x){ if(x.id) have++; });
+      var r = JSON.parse(LynxosYTM.getNewReleasesMore(englishOnlyEnabled(), have));
+      if(!r || r.error) return { added: 0, done: true };
+      var gridEl = grid.querySelector("#asGridEl");
+      if(!gridEl) return { added: 0, done: true };
+      var added = 0;
+      (r.items || []).forEach(function(a){
+        var x = { kind: a.kind || "album", name: a.title || "", artist: a.artist || "",
+                  art: a.thumb || "", id: a.browseId || "", explicit: !!a.explicit };
+        if(!x.name || !x.artist || !x.id) return;
+        var dup = false;
+        items.forEach(function(y){ if(y.id && y.id === x.id) dup = true; });
+        if(dup) return;
+        items.push(x);
+        gridEl.insertAdjacentHTML("beforeend", asCardHtml(x, items.length - 1));
+        added++;
+      });
+      if(added) bindAsCards(gridEl, items);
+      return { added: added, done: !!r.done };
+    }
+  };
+  /* If the first page doesn't fill the screen, start filling now. */
+  setTimeout(seeAllMaybeLoad, 50);
+}
+function openAlbumsSinglesSeeAll(items, withAlbumPager){
   if(!items || !items.length){ say("New releases are still loading."); return; }
   openSeeAll("Albums & singles", function(grid){
     /* v2.2.82: search icon in the header row, per his screenshot — filters this list. */
     grid.innerHTML = "<div class='asSearchRow'><button class='iconbtn' id='asSearchToggle' aria-label='Search this list' aria-expanded='false'>🔍</button>" +
       "<input id='asSearchInput' hidden type='search' placeholder='Search albums & singles' aria-label='Search albums and singles'></div>" +
-      "<div class='asGrid' id='asGridEl'>" + items.map(function(x, i){
-      var sub = releaseKindLabel(x.kind) + " • " + x.artist;
-      return "<button class='asCard' data-asidx='" + i + "' aria-label='" + esc(x.name) + ", " + esc(sub) + "'>" +
-        (x.art ? "<img src='" + esc(x.art) + "' alt=''>" : "") +
-        "<div class='an'>" + (x.explicit ? "<span class='explicitBadge' aria-label='Explicit'>E</span> " : "") + esc(x.name) + "</div>" +
-        "<div class='aa'>" + esc(sub) + "</div></button>";
-    }).join("") + "</div>";
+      "<div class='asGrid' id='asGridEl'>" + items.map(function(x, i){ return asCardHtml(x, i); }).join("") + "</div>";
     var gridEl = grid.querySelector("#asGridEl");
     var input = grid.querySelector("#asSearchInput");
     var toggle = grid.querySelector("#asSearchToggle");
@@ -7386,28 +7491,15 @@ function openAlbumsSinglesSeeAll(items){
         card.style.display = (!q || hay.indexOf(q) >= 0) ? "" : "none";
       });
     });
-    grid.querySelectorAll("[data-asidx]").forEach(function(b){
-      b.addEventListener("click", function(){
-        var x = items[parseInt(b.getAttribute("data-asidx"), 10)];
-        if(!x) return;
-        if(x.videoId && !x.id){
-          playVideo({ videoId: x.videoId, title: x.name, channel: x.artist, thumb: x.art, art: x.art,
-            resolveQuery: x.artist + " " + x.name + " official audio",
-            fallbackQuery: x.artist + " " + x.name }, [{ videoId: x.videoId }], 0, true);
-        } else if(x.id){
-          openAlbumById(x.id, x.name, x.artist, x.art);
-        } else if(x.resolveQuery){
-          /* v2.2.82: singles from the Home shelf are playable tracks, not albums. */
-          var tr = { videoId: "", title: x.name, channel: x.artist, thumb: x.art, art: x.art,
-            resolveQuery: x.resolveQuery, fallbackQuery: x.fallbackQuery || (x.artist + " " + x.name) };
-          playVideo(tr, [tr], 0, true);
-        }
-      });
-    });
+    bindAsCards(grid, items);
+    /* v2.2.151: arm the endless pager AFTER the grid exists (and
+       after openSeeAll cleared any previous pager — the arm runs
+       inside the build callback, so set it here, not before). */
+    if(withAlbumPager) armNewReleasesPager(grid, items);
   });
 }
 $("allReleasesSeeAllBtn").addEventListener("click", function(){
-  openAlbumsSinglesSeeAll(allReleasesCache);
+  openAlbumsSinglesSeeAll(allReleasesCache, true);
 });
 /* v2.2.81: YouTube Music-style Explore — category cards, new albums & singles,
    striped genre pills, ranked trending list. Music only: no podcasts, no videos. */
@@ -7465,9 +7557,15 @@ function loadExploreNew(){
   try {
     if(typeof LynxosYTM !== "undefined" && LynxosYTM.getNewReleases){
       var a = JSON.parse(LynxosYTM.getNewReleases(60, englishOnlyEnabled()));
-      /* v2.2.97: English-only filter BEFORE the slice, so the shelf still fills.
-         v2.2.99: gated by the Settings toggle (default on). */
-      if(a && !a.error){ albums = (a || []).filter(function(x){ return x.title && (!englishOnlyEnabled() || isLatinItem(x.title, x.artist || "")); }).slice(0, 12).map(function(x){
+      /* v2.2.97: English-only filter, gated by the Settings toggle
+         (default on, v2.2.99).
+         v2.2.151: NO slice here anymore. The cache holds the FULL
+         lists — the old .slice(0, 12) on each kind capped the
+         cache itself at 24, so See All could never show more than
+         the shelf did. The shelf slice now lives in
+         renderExploreNew, and See All reads the full cache (plus
+         whatever the endless pager appends). */
+      if(a && !a.error){ albums = (a || []).filter(function(x){ return x.title && (!englishOnlyEnabled() || isLatinItem(x.title, x.artist || "")); }).map(function(x){
         return { kind: x.kind || "album", name: x.title || "", artist: x.artist || "", art: x.thumb || "",
                  id: x.browseId || "", explicit: !!x.explicit };
       }); }
@@ -7475,10 +7573,11 @@ function loadExploreNew(){
   } catch(e){}
   try {
     if(typeof LynxosYTM !== "undefined" && LynxosYTM.getCharts){
-      var c = JSON.parse(LynxosYTM.getCharts("US", 60));
-      /* v2.2.97: English-only filter BEFORE the slice, so the shelf still fills.
-         v2.2.99: gated by the Settings toggle (default on). */
-      if(c && !c.error){ singles = (c || []).filter(function(x){ return x.title && (!englishOnlyEnabled() || isLatinItem(x.title, x.channel || x.ownerChannel || "")); }).slice(0, 12).map(function(x){
+      /* v2.2.151: fetch the full charts list (100, same as Home
+         singles) for the cache; the shelf still shows 12 singles —
+         via the render slice, not a cache slice. */
+      var c = JSON.parse(LynxosYTM.getCharts("US", 100));
+      if(c && !c.error){ singles = (c || []).filter(function(x){ return x.title && (!englishOnlyEnabled() || isLatinItem(x.title, x.channel || x.ownerChannel || "")); }).map(function(x){
         return { kind: "single", name: x.title || "", artist: x.channel || x.ownerChannel || "",
                  art: x.thumb || x.art || "", videoId: x.videoId || "" };
       }); }
@@ -7501,8 +7600,12 @@ function exploreNewCard(x){
 function renderExploreNew(items){
   var box = $("exploreNew");
   if(!box) return;
-  box.innerHTML = items.map(exploreNewCard).join("");
-  bindExploreNewCards(box, items);
+  /* v2.2.151: the SHELF renders at most 24 cards (the old 12 + 12
+     look) — but the slice happens here, at render time, never on
+     the cache See All reads. */
+  var shelf = (items || []).slice(0, 24);
+  box.innerHTML = shelf.map(exploreNewCard).join("");
+  bindExploreNewCards(box, shelf);
 }
 function bindExploreNewCards(root, items){
   root.querySelectorAll("[data-expkind]").forEach(function(b){
@@ -7521,8 +7624,11 @@ function bindExploreNewCards(root, items){
   });
 }
 function openExploreNewSeeAll(){
-  /* v2.2.82: the combined "Albums & singles" 2-column grid from his screenshot. */
-  openAlbumsSinglesSeeAll(exploreNewCache);
+  /* v2.2.82: the combined "Albums & singles" 2-column grid from his screenshot.
+     v2.2.151: with the endless album pager — the cache now holds the
+     FULL lists (see loadExploreNew), and scrolling keeps pulling
+     new-release albums from the bridge session. */
+  openAlbumsSinglesSeeAll(exploreNewCache, true);
 }
 function loadExploreTrending(){
   var box = $("exploreTrending");
@@ -7533,7 +7639,11 @@ function loadExploreTrending(){
     if(typeof LynxosYTM !== "undefined" && LynxosYTM.getCharts){
       var c = JSON.parse(LynxosYTM.getCharts("US", 100));
       if(c && !c.error && c.length){
-        exploreChartsCache = c.filter(function(x){ return x.title; }).slice(0, 25).map(function(x){
+        /* v2.2.151: same cache/shelf separation as Explore New —
+           the cache keeps everything fetched (100); the old
+           .slice(0, 25) here capped the Charts See All at 25 too.
+           The ranked shelf slices at render (renderExploreTrending). */
+        exploreChartsCache = c.filter(function(x){ return x.title; }).map(function(x){
           return { videoId: x.videoId || "", title: x.title || "", channel: x.channel || x.ownerChannel || "",
                    thumb: x.thumb || x.art || "", art: x.thumb || x.art || "",
                    resolveQuery: (x.channel || "") + " " + (x.title || "") + " official audio",
@@ -7550,6 +7660,9 @@ function loadExploreTrending(){
 function renderExploreTrending(tracks){
   var box = $("exploreTrending");
   if(!box) return;
+  /* v2.2.151: the ranked shelf shows the top 25 — sliced here, at
+     render, so the cache behind Charts See All stays complete. */
+  tracks = (tracks || []).slice(0, 25);
   box.innerHTML = tracks.map(function(t, i){
     return "<button class='trank' data-trank='" + i + "' aria-label='Play " + esc(t.title) + " by " + esc(t.channel) + ", ranked " + (i + 1) + "'>" +
       "<span class='rnum' aria-hidden='true'>" + (i + 1) + "</span>" +
@@ -7611,6 +7724,17 @@ function renderMixes(){
 /* See all: open a full vertical list for a Home row, so everything can be
    browsed by scrolling up and down instead of swiping sideways. */
 function openSeeAll(title, build){
+  /* v2.2.151: record the REAL tab this See All was opened from
+     before state.tab becomes the pseudo-tab "seeall" below.
+     closeSeeAll returns there (it used to always land on Home),
+     and an album opened from this grid returns to the grid itself
+     (see closeAlbumPanel). A See All opened over another See All
+     keeps the earlier origin. */
+  if(state.tab === "home" || state.tab === "explore" || state.tab === "library"){
+    state.seeAllReturnTab = state.tab;
+  }
+  /* A fresh grid never inherits a previous grid's pager. */
+  state.seeAllPager = null;
   $("seeAllTitle").textContent = title;
   var grid = $("seeAllGrid");
   grid.innerHTML = "";
@@ -7633,13 +7757,17 @@ function openSeeAll(title, build){
 }
 function closeSeeAll(){
   $("seeAllView").hidden = true;
+  state.seeAllPager = null;
   /* v2.2.53: Return to artist page if we came from there */
   if(state.seeAllFromArtist){
     state.seeAllFromArtist = false;
     $("artistView").hidden = false;
     say("Back to artist.");
   } else {
-    showTab("home");
+    /* v2.2.151: back to the tab this See All was opened from
+       (recorded in openSeeAll) — it used to always land on Home,
+       even when the list was opened from Explore. */
+    showTab(state.seeAllReturnTab || "home");
   }
 }
 function openMixesSeeAll(){
@@ -7732,6 +7860,16 @@ function closeAlbumPanel(){
     state.searchOpen = true;
     $("searchView").hidden = false;
     say("Back to search.");
+  } else if(ret === "seeall"){
+    /* v2.2.151: the album was opened from a See All grid — go back
+       to that grid. Its DOM was never rebuilt while the album page
+       was up (showAlbumPage only hides views), so the exact list
+       and scroll position are still there; the old code called
+       showTab("seeall"), which hid every view and left a blank
+       screen. state.tab is still "seeall" here, and closeSeeAll
+       knows the grid's real origin tab. */
+    $("seeAllView").hidden = false;
+    say("Back.");
   } else if(ret){
     showTab(ret);
   } else {
@@ -8868,7 +9006,15 @@ function drainYtmTokenEvent(){
     var raw = LynxosYTM.takeTokenEvent();
     if(!raw) return;
     var ev = JSON.parse(raw);
-    if(!ev || !ev.event) return;
+    if(!ev) return;
+    /* v2.2.151: the bridge now attaches the RAW import error to the
+       event (import_error) — write it to the Playback log verbatim,
+       so a failed import can be diagnosed from Settings instead of
+       collapsing into a canned on-screen line. */
+    if(ev.import_error){
+      try { if(typeof LynxosPlayer !== "undefined" && LynxosPlayer.diagEvent) LynxosPlayer.diagEvent("ytm import error " + String(ev.import_error)); } catch(e){}
+    }
+    if(!ev.event) return;
     var line = "ytm token " + ev.event +
       " age=" + (typeof ev.age_s === "number" && ev.age_s >= 0 ? Math.round(ev.age_s) + "s" : "?") +
       " providerRefresh=" + (ev.has_provider_refresh ? "yes" : "no");
@@ -8946,10 +9092,17 @@ function importFromYouTubeMusic(){
       /* v2.2.150: say WHY a signed-in user is being asked to sign
          in again — YouTube access rides on a Google token that
          lasts about an hour; the sign-in that stays alive is the
-         app's own session, a different credential. */
+         app's own session, a different credential.
+         v2.2.151: the fallback no longer blames the connection for
+         errors that have nothing to do with the network (a bridge
+         AttributeError wore that line for months). Only genuinely
+         network-shaped errors get the connection wording; anything
+         else points at the Playback log, where the bridge now
+         writes the real error text (see drainYtmTokenEvent). */
       if(/401|unauthorized|TOKEN_EXPIRED/i.test(err)) return "Your YouTube access expired — it lasts about an hour after signing in, even though the app still shows you signed in. Sign out and back in, then try again.";
       if(/403|forbidden/i.test(err)) return "YouTube refused access. Sign out and back in and make sure YouTube access is granted.";
-      return "YouTube import failed. Check your connection and try again.";
+      if(/timed out|timeout|connection|network|unreachable|getaddrinfo|name or service|socket|econn|ssl|certificate/i.test(err)) return "YouTube import failed. Check your connection and try again.";
+      return "YouTube import failed. The details are in Settings, in the Playback log.";
     }
     if(likedErr || histErr){
       var msg = importErrText(likedErr || histErr);
@@ -8961,7 +9114,11 @@ function importFromYouTubeMusic(){
     }
     renderHome();
   } catch(e){
-    if(status) status.innerHTML = "<p style='color:#f66'>Import failed. Check your connection.</p>";
+    /* v2.2.151: same honesty rule as importErrText — a page-side
+       failure (bridge missing, bad reply) is not a connection
+       problem; log the real text and point at the log. */
+    try { if(typeof LynxosPlayer !== "undefined" && LynxosPlayer.diagEvent) LynxosPlayer.diagEvent("ytm import error " + (e && e.message ? e.message : String(e))); } catch(e2){}
+    if(status) status.innerHTML = "<p style='color:#f66'>Import failed. The details are in Settings, in the Playback log.</p>";
     say("Import failed.");
   }
 }
