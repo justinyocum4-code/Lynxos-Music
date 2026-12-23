@@ -255,6 +255,37 @@
   #albumList .albumsGrid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px 12px; width: 100%; }
   #albumList .albumCard { min-width: 0; max-width: none; width: 100%; }
   #albumList .albumCard img { width: 100%; height: auto; aspect-ratio: 1; }
+  /* v2.2.158: playlist cards — the same square-card language as the
+     saved-albums grid: big art on top, large name, count beneath.
+     Replaces the small text rows Justin could not see (his ask:
+     the Playlists section "needs an upgrade", album-art style).
+     Art is a collage of the playlist's first distinct song covers:
+     n1 full-bleed, n2 side by side, n3 one tall + two stacked,
+     n4 a 2x2 grid; n0 is a gold-and-black placeholder tile. */
+  #playlistList .plGrid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px 12px; width: 100%; }
+  .plCell { min-width: 0; }
+  .plCard { display: block; width: 100%; background: transparent; border: none; border-radius: 0; overflow: hidden; color: #fff; padding: 0; text-align: left; cursor: pointer; }
+  .plArt { position: relative; width: 100%; aspect-ratio: 1; border-radius: 4px; overflow: hidden; background: var(--surface2); }
+  .plArt img { position: absolute; object-fit: cover; display: block; }
+  .plArt.n1 img { left: 0; top: 0; width: 100%; height: 100%; }
+  .plArt.n2 img { top: 0; width: 50%; height: 100%; }
+  .plArt.n2 img:nth-child(1) { left: 0; }
+  .plArt.n2 img:nth-child(2) { left: 50%; }
+  .plArt.n3 img:nth-child(1) { left: 0; top: 0; width: 50%; height: 100%; }
+  .plArt.n3 img:nth-child(2) { left: 50%; top: 0; width: 50%; height: 50%; }
+  .plArt.n3 img:nth-child(3) { left: 50%; top: 50%; width: 50%; height: 50%; }
+  .plArt.n4 img { width: 50%; height: 50%; }
+  .plArt.n4 img:nth-child(1) { left: 0; top: 0; }
+  .plArt.n4 img:nth-child(2) { left: 50%; top: 0; }
+  .plArt.n4 img:nth-child(3) { left: 0; top: 50%; }
+  .plArt.n4 img:nth-child(4) { left: 50%; top: 50%; }
+  .plArt .plPh { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 56px; color: var(--gold); background: linear-gradient(135deg, #3a2f10, #1a1a1a); border: 1px solid #4a3d1a; border-radius: 4px; box-sizing: border-box; }
+  .plCard .pn { font-size: 16px; font-weight: 600; padding: 8px 2px 0; color: var(--text); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .plCard .pn .pcn { color: var(--muted); font-weight: 400; }
+  .plCard .pc { font-size: 13px; color: var(--muted); padding: 2px 2px 0; }
+  .plActions { margin-top: 6px; justify-content: flex-start; }
+  body.light .plCard { color: #1a1a1a; }
+  body.light .plCard .pn { color: #1a1a1a; }
   /* v2.2.83: Songs 2-column grid with centered play buttons, per his YTM screenshot. */
   .songGrid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px 12px; width: 100%; }
   .songCard { min-width: 0; }
@@ -493,6 +524,10 @@
      for 10-foot viewing. Phone CSS is untouched. */
   body.tv .asGrid, body.tv .songGrid, body.tv .recentGrid,
   body.tv #albumList .albumsGrid { grid-template-columns: repeat(4, 1fr); gap: 20px 16px; }
+  /* v2.2.158: playlist cards get the same TV treatment as albums. */
+  body.tv #playlistList .plGrid { grid-template-columns: repeat(4, 1fr); gap: 20px 16px; }
+  body.tv .plCard .pn { font-size: 22px; }
+  body.tv .plCard .pc { font-size: 20px; }
   body.tv .asGrid .an, body.tv .songGrid .an, body.tv .recentGrid .an,
   body.tv #albumList .albumsGrid .an { font-size: 22px; }
   body.tv .asGrid .aa, body.tv .songGrid .aa, body.tv .recentGrid .aa,
@@ -556,7 +591,7 @@
   /* v2.2.114: focused cards fill with a gold tint alongside the outline -
      an outline alone is easy to miss at 10 feet. Paint only: no transform,
      the D-pad controller measures getBoundingClientRect. */
-  body.tv .albumCard:focus, body.tv .mixCard:focus, body.tv .recentCard:focus, body.tv .catCard:focus, body.tv .trank:focus, body.tv .chip:focus, body.tv .genrePill:focus { background: rgba(212,175,55,.18); }
+  body.tv .albumCard:focus, body.tv .plCard:focus, body.tv .mixCard:focus, body.tv .recentCard:focus, body.tv .catCard:focus, body.tv .trank:focus, body.tv .chip:focus, body.tv .genrePill:focus { background: rgba(212,175,55,.18); }
   /* v2.2.114: the create sheet is a centered dialog on TV, not a bottom
      sheet; its options meet the 22px floor; the FAB is a full 76px target
      and its base bottom offset (150px) clears the mini player. */
@@ -616,7 +651,7 @@
 <!-- v2.2.89: TV-visible toast (say() shows it on TV; phones never see it). -->
 <div id="tvToast" hidden></div>
 <div id="ytplayer" aria-hidden="true"></div>
-<header class="topbar"><button class="iconbtn gold" id="tvMenuBtn" aria-label="Open menu" onclick="openTvMenu()">☰ Menu</button><span class="logo">🎵 Lynxos Music</span><small>v2.2.157</small><button class="iconbtn" id="homeSearchBtn" aria-label="Search music" style="margin-left:auto">🔍</button><button class="iconbtn gold" id="accountBtn" aria-label="Account" onclick="openAccount()"><svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 12c2.7 0 5-2.3 5-5s-2.3-5-5-5-5 2.3-5 5 2.3 5 5 5zm0 2c-3.3 0-10 1.7-10 5v3h20v-3c0-3.3-6.7-5-10-5z"/></svg></button><button class="iconbtn gold" id="topbarSettingsBtn" aria-label="Open settings">⚙️</button></header>
+<header class="topbar"><button class="iconbtn gold" id="tvMenuBtn" aria-label="Open menu" onclick="openTvMenu()">☰ Menu</button><span class="logo">🎵 Lynxos Music</span><small>v2.2.158</small><button class="iconbtn" id="homeSearchBtn" aria-label="Search music" style="margin-left:auto">🔍</button><button class="iconbtn gold" id="accountBtn" aria-label="Account" onclick="openAccount()"><svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 12c2.7 0 5-2.3 5-5s-2.3-5-5-5-5 2.3-5 5 2.3 5 5 5zm0 2c-3.3 0-10 1.7-10 5v3h20v-3c0-3.3-6.7-5-10-5z"/></svg></button><button class="iconbtn gold" id="topbarSettingsBtn" aria-label="Open settings">⚙️</button></header>
 <main>
   <section id="homeView" role="tabpanel" aria-labelledby="tab-home">
     <!-- v2.2.67: YouTube Music-style home - genre chips -->
@@ -817,7 +852,7 @@
     </div>
     <div class="card" id="settingsAboutCard" tabindex="0" aria-label="About">
       <h3>About</h3>
-      <p class="hint">Lynxos Music v2.2.157. Plays through the app's built-in player — strictly music, no interviews or talk videos — and keeps playing with the screen off. Home has your mixes and new releases from your favorite artists, Explore has genre stations, and your Library keeps songs, albums, playlists, and artists separate. Any album page has a Save album button, and every Home row has a See all button for a full vertical list. The YouTube Music button sends a song to your YouTube Music app.</p>
+      <p class="hint">Lynxos Music v2.2.158. Plays through the app's built-in player — strictly music, no interviews or talk videos — and keeps playing with the screen off. Home has your mixes and new releases from your favorite artists, Explore has genre stations, and your Library keeps songs, albums, playlists, and artists separate. Any album page has a Save album button, and every Home row has a See all button for a full vertical list. The YouTube Music button sends a song to your YouTube Music app.</p>
     </div>
   </section>
 </main>
@@ -5368,18 +5403,61 @@ function repairImportedPlaylists(){
     try { localStorage.setItem("lm_pl_fix_156", "1"); } catch(e){}
   } catch(e){}
 }
+/* v2.2.158: the art block for a playlist card — a collage of the
+   playlist's first distinct song covers. Distinct songs first
+   (dedupe by videoId, first occurrence wins), then their art
+   URLs (art, falling back to thumb) deduped by URL, capped at
+   4. No art at all renders the gold-and-black placeholder tile.
+   Pure markup: no store reads or writes. */
+function playlistArtHTML(tracks){
+  var songs = [], seenId = {};
+  (Array.isArray(tracks) ? tracks : []).forEach(function(t){
+    if(!t) return;
+    var id = t.videoId || "";
+    if(id){
+      if(seenId[id]) return;
+      seenId[id] = 1;
+    }
+    songs.push(t);
+  });
+  var arts = [], seenUrl = {};
+  songs.forEach(function(t){
+    var u = t.art || t.thumb || "";
+    if(u && !seenUrl[u]){ seenUrl[u] = 1; arts.push(u); }
+  });
+  arts = arts.slice(0, 4);
+  if(!arts.length) return '<div class="plArt n0"><div class="plPh" aria-hidden="true">♫</div></div>';
+  return '<div class="plArt n' + arts.length + '">' + arts.map(function(u){
+    return '<img src="' + esc(u) + '" alt="">';
+  }).join("") + "</div>";
+}
 function renderPlaylists(){
   var pls = getPlaylists();
   var names = Object.keys(pls);
   var box = $("playlistList");
   $("playlistDetail").innerHTML = "";
   if(!names.length){ box.innerHTML = '<div class="empty">No playlists yet. Create one above.</div>'; return; }
-  box.innerHTML = names.map(function(n){
-    return '<div class="card"><h3>' + esc(n) + ' (' + pls[n].length + ')</h3>' +
-      '<div class="row"><button class="btn small" data-openpl="' + esc(n) + '">Open</button>' +
-      '<button class="btn small secondary" data-playpl="' + esc(n) + '">Play all</button>' +
-      '<button class="btn small secondary" data-delpl="' + esc(n) + '">Delete</button></div></div>';
-  }).join("");
+  /* v2.2.158: big square cards in the saved-albums grid style —
+     the whole card is the Open tap target (openPlaylist, as
+     before); Play all and Delete, the rows' other two actions,
+     stay as labelled buttons under each card. The name line
+     keeps the app's "Name (N)" convention (muted span) and the
+     line beneath reads "N songs", like the album cards. */
+  box.innerHTML = '<div class="plGrid">' + names.map(function(n){
+    var tracks = Array.isArray(pls[n]) ? pls[n] : [];
+    var count = tracks.length;
+    var countTxt = count + (count === 1 ? " song" : " songs");
+    return '<div class="plCell">' +
+      '<button type="button" class="plCard" data-openpl="' + esc(n) + '" aria-label="Playlist ' + esc(n) + ", " + countTxt + '">' +
+        playlistArtHTML(tracks) +
+        '<div class="pn">' + esc(n) + ' <span class="pcn">(' + count + ')</span></div>' +
+        '<div class="pc">' + countTxt + '</div>' +
+      '</button>' +
+      '<div class="row plActions">' +
+        '<button class="btn small secondary" data-playpl="' + esc(n) + '">Play all</button>' +
+        '<button class="btn small secondary" data-delpl="' + esc(n) + '">Delete</button>' +
+      '</div></div>';
+  }).join("") + "</div>";
   box.querySelectorAll("[data-openpl]").forEach(function(b){ b.addEventListener("click", function(){ openPlaylist(b.getAttribute("data-openpl")); }); });
   box.querySelectorAll("[data-playpl]").forEach(function(b){
     b.addEventListener("click", function(){
