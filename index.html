@@ -616,7 +616,7 @@
 <!-- v2.2.89: TV-visible toast (say() shows it on TV; phones never see it). -->
 <div id="tvToast" hidden></div>
 <div id="ytplayer" aria-hidden="true"></div>
-<header class="topbar"><button class="iconbtn gold" id="tvMenuBtn" aria-label="Open menu" onclick="openTvMenu()">☰ Menu</button><span class="logo">🎵 Lynxos Music</span><small>v2.2.156</small><button class="iconbtn" id="homeSearchBtn" aria-label="Search music" style="margin-left:auto">🔍</button><button class="iconbtn gold" id="accountBtn" aria-label="Account" onclick="openAccount()"><svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 12c2.7 0 5-2.3 5-5s-2.3-5-5-5-5 2.3-5 5 2.3 5 5 5zm0 2c-3.3 0-10 1.7-10 5v3h20v-3c0-3.3-6.7-5-10-5z"/></svg></button><button class="iconbtn gold" id="topbarSettingsBtn" aria-label="Open settings">⚙️</button></header>
+<header class="topbar"><button class="iconbtn gold" id="tvMenuBtn" aria-label="Open menu" onclick="openTvMenu()">☰ Menu</button><span class="logo">🎵 Lynxos Music</span><small>v2.2.157</small><button class="iconbtn" id="homeSearchBtn" aria-label="Search music" style="margin-left:auto">🔍</button><button class="iconbtn gold" id="accountBtn" aria-label="Account" onclick="openAccount()"><svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 12c2.7 0 5-2.3 5-5s-2.3-5-5-5-5 2.3-5 5 2.3 5 5 5zm0 2c-3.3 0-10 1.7-10 5v3h20v-3c0-3.3-6.7-5-10-5z"/></svg></button><button class="iconbtn gold" id="topbarSettingsBtn" aria-label="Open settings">⚙️</button></header>
 <main>
   <section id="homeView" role="tabpanel" aria-labelledby="tab-home">
     <!-- v2.2.67: YouTube Music-style home - genre chips -->
@@ -817,7 +817,7 @@
     </div>
     <div class="card" id="settingsAboutCard" tabindex="0" aria-label="About">
       <h3>About</h3>
-      <p class="hint">Lynxos Music v2.2.156. Plays through the app's built-in player — strictly music, no interviews or talk videos — and keeps playing with the screen off. Home has your mixes and new releases from your favorite artists, Explore has genre stations, and your Library keeps songs, albums, playlists, and artists separate. Any album page has a Save album button, and every Home row has a See all button for a full vertical list. The YouTube Music button sends a song to your YouTube Music app.</p>
+      <p class="hint">Lynxos Music v2.2.157. Plays through the app's built-in player — strictly music, no interviews or talk videos — and keeps playing with the screen off. Home has your mixes and new releases from your favorite artists, Explore has genre stations, and your Library keeps songs, albums, playlists, and artists separate. Any album page has a Save album button, and every Home row has a See all button for a full vertical list. The YouTube Music button sends a song to your YouTube Music app.</p>
     </div>
   </section>
 </main>
@@ -1020,7 +1020,7 @@ function say(msg, opts){
 function getJSON(k, fb){ try { var v = localStorage.getItem(k); return v ? JSON.parse(v) : fb; } catch(e){ return fb; } }
 function setJSONRaw(k, v){ try { localStorage.setItem(k, JSON.stringify(v)); } catch(e){} }
 /* v2.2.90: cloud sync — every library write also schedules an upload. */
-var LIB_SYNC_KEYS = ["lm_albums","lm_liked","lm_playlists","lm_history"];
+var LIB_SYNC_KEYS = ["lm_albums","lm_liked","lm_playlists","lm_history","lm_removed"];
 function setJSON(k, v){
   setJSONRaw(k, v);
   try {
@@ -1034,6 +1034,13 @@ function setJSON(k, v){
    - Download: on app start and right after sign-in, when the cloud copy is newer.
    - Conflict rule: newest updated_at wins (last write wins). */
 var CLOUD_TABLE = "lynxos_music_library";
+/* v2.2.157: the removed-from-Liked tombstone set (lm_removed)
+   rides the library sync inside the uploaded playlists object
+   under this reserved key — the library table has no column for
+   it. It exists only in the upload copy and in rows in transit:
+   applyCloudRow extracts it on the way in (union into lm_removed)
+   and the local lm_playlists store never holds it. */
+var LM_REMOVED_KEY = "__lm_removed_liked__";
 var _syncTimer = null, _syncApplying = false, _syncBusy = false;
 /* v2.2.97: bounded failure backoff — a failed automatic sync waits
    (30s, 60s, 120s … up to 15 min) instead of retrying after every
@@ -1076,7 +1083,8 @@ function cloudRowCount(row){
   try {
     var a = (row.albums || []).length, l = (row.liked || []).length, h = (row.history || []).length, pc = 0;
     var p = row.playlists || {};
-    for(var k in p){ if(p.hasOwnProperty(k)) pc++; }
+    /* v2.2.157: the reserved tombstone key is not a playlist. */
+    for(var k in p){ if(p.hasOwnProperty(k) && k !== LM_REMOVED_KEY) pc++; }
     return a + l + h + pc;
   } catch(e){ return 0; }
 }
@@ -1168,10 +1176,22 @@ function cloudUploadNow(quiet){
   _syncBusy = true;
   function done(){ _syncBusy = false; }
   var now = new Date().toISOString();
+  /* v2.2.157: the tombstone set rides this upload inside a copy
+     of the playlists map under LM_REMOVED_KEY (see the note at
+     CLOUD_TABLE). Injected only when non-empty, and only into
+     the copy — the local store never holds the key. */
+  var uplPlaylists = getPlaylists();
+  var remIds = getRemovedIds();
+  if(remIds.length){
+    var uplCopy = {};
+    for(var pk in uplPlaylists){ if(uplPlaylists.hasOwnProperty(pk)) uplCopy[pk] = uplPlaylists[pk]; }
+    uplCopy[LM_REMOVED_KEY] = remIds.slice();
+    uplPlaylists = uplCopy;
+  }
   var body = {
     user_id: user.id,
     albums: getAlbums(), liked: getLiked(),
-    playlists: getPlaylists(), history: getHistory(),
+    playlists: uplPlaylists, history: getHistory(),
     updated_at: now
   };
   var n = localLibCount();
@@ -1202,6 +1222,43 @@ function cloudDownloadNow(cb, quiet){
   /* v2.2.92: kept for compatibility — full bidirectional sync now lives in cloudSyncNow. */
   try { cloudSyncNow(quiet); if(cb) cb(false); } catch(e){ if(cb) cb(false); }
 }
+/* v2.2.157: build the lm_playlists value a cloud apply installs.
+   Three things happen to the row's playlists on the way in:
+   (1) the reserved tombstone key is extracted — its ids union
+       into the local lm_removed set — and never stored as a
+       playlist;
+   (2) any value in the imported-playlist dict shape is converted
+       to the native array shape (the same conversion the on-load
+       repair runs), so a bad shape arriving by sync is fixed at
+       the door instead of being installed raw;
+   (3) the result is UNION-merged over the local map: a key
+       present on either side survives, and for a key present in
+       both the cloud (applied) value wins. Playlists only —
+       liked, albums and history keep last-writer-wins in
+       applyCloudRow. The accepted caveat: a playlist deleted
+       locally can return if the other device's copy still has
+       it and a later row applies; no tombstones for playlists. */
+function mergeCloudPlaylists(rowPlaylists){
+  var cloud = {};
+  if(rowPlaylists && typeof rowPlaylists === "object" && !Array.isArray(rowPlaylists)){
+    for(var n in rowPlaylists){ if(rowPlaylists.hasOwnProperty(n)) cloud[n] = rowPlaylists[n]; }
+  }
+  var rowRemoved = cloud[LM_REMOVED_KEY];
+  delete cloud[LM_REMOVED_KEY];
+  if(Array.isArray(rowRemoved)){
+    var cur = getRemovedIds(), grown = false;
+    rowRemoved.forEach(function(id){
+      if(typeof id === "string" && id && cur.indexOf(id) < 0){ cur.push(id); grown = true; }
+    });
+    if(grown) setJSONRaw("lm_removed", cur);
+  }
+  convertImportedPlaylistShapes(cloud);
+  var local = getPlaylists();
+  var merged = {};
+  for(var ln in local){ if(local.hasOwnProperty(ln)) merged[ln] = local[ln]; }
+  for(var cn in cloud){ if(cloud.hasOwnProperty(cn)) merged[cn] = cloud[cn]; }
+  return merged;
+}
 function applyCloudRow(row){
   /* v2.2.97: remember TV focus before the re-render — the innerHTML
      rebuilds below destroy the focused control. Restored afterwards;
@@ -1212,7 +1269,9 @@ function applyCloudRow(row){
   try {
     setJSONRaw("lm_albums", row.albums || []);
     setJSONRaw("lm_liked", row.liked || []);
-    setJSONRaw("lm_playlists", row.playlists || {});
+    /* v2.2.157: playlists go through mergeCloudPlaylists —
+       tombstone extraction, shape conversion, union merge. */
+    setJSONRaw("lm_playlists", mergeCloudPlaylists(row.playlists));
     setJSONRaw("lm_history", row.history || []);
     setLocalLibTs(row.updated_at || new Date().toISOString());
     setLastSyncOk(new Date().toISOString());
@@ -4736,8 +4795,21 @@ function renderQueue(){
 "use strict";
 /* ================= library ================= */
 function renderLibrary(){
-  renderPlaylists(); renderLiked(); renderAlbums(); renderArtists(); renderHistory();
-  renderRecentActivity();
+  /* v2.2.157: every segment renders inside its own try/catch.
+     One bad store entry must never kill the whole pass or freeze
+     a later segment at its last good paint — the v2.2.156 device
+     bug was exactly that: an album with no tracks array made
+     renderAlbums throw, every later pass died before
+     renderRecentActivity, and Recent kept showing a playlist
+     the sync had already removed (a ghost card). With isolation
+     plus the getAlbums coercion, Recent always repaints from
+     the current store. */
+  try { renderPlaylists(); } catch(e){}
+  try { renderLiked(); } catch(e){}
+  try { renderAlbums(); } catch(e){}
+  try { renderArtists(); } catch(e){}
+  try { renderHistory(); } catch(e){}
+  try { renderRecentActivity(); } catch(e){}
 }
 /* v2.2.81: Recent activity — 2-column YouTube Music-style card grid. */
 function recentArtistArt(name){
@@ -4884,7 +4956,23 @@ try {
   $("newSheetScrim").addEventListener("click", closeNewSheet);
 } catch(e){}
 /* ---- albums (v2.0: Takeout groups full albums here, separate from songs) ---- */
-function getAlbums(){ return getJSON("lm_albums", []); }
+/* v2.2.157: coerce on read — an album whose tracks is missing or
+   not an array gets an empty one. Every current in-page writer
+   sets tracks; a tracks-less album can only arrive via a cloud
+   row written by an older build, and the unguarded tracks.length
+   reads (renderAlbums, renderArtists, openLocalAlbum,
+   organizeAlbums) would throw on it — the freeze half of the
+   v2.2.156 device bug. getJSON returns a fresh parse per call,
+   so coercing the copy is safe; the healed shape is written
+   back on the next saveAlbums and uploaded on the next sync. */
+function getAlbums(){
+  var a = getJSON("lm_albums", []);
+  if(!Array.isArray(a)) return [];
+  a.forEach(function(al){
+    if(al && typeof al === "object" && !Array.isArray(al.tracks)) al.tracks = [];
+  });
+  return a;
+}
 function saveAlbums(a){ setJSON("lm_albums", a); }
 function renderAlbums(){
   var box = $("albumList");
@@ -5186,7 +5274,36 @@ function renderArtists(){
 /* ---- playlists ---- */
 function getPlaylists(){ return getJSON("lm_playlists", {}); }
 function savePlaylists(p){ setJSON("lm_playlists", p); }
-/* v2.2.156: one-time repair of imported playlists stored in a
+/* v2.2.157: the removed-from-Liked tombstone set. When a song
+   leaves Liked songs through the app's unlike path (toggleLike),
+   its videoId is recorded here; the YouTube Music import's liked
+   leg skips tombstoned ids, so a song Justin deleted in the app
+   is not re-added by a resync just because it is still liked on
+   YouTube itself. Liking the song again in the app clears its
+   tombstone. The set lives in lm_removed, is written through
+   setJSON (so it schedules sync uploads like any library store),
+   and rides the cloud sync inside the playlists object under
+   LM_REMOVED_KEY — see mergeCloudPlaylists for the apply side,
+   where it merges as a UNION: a removal recorded on either
+   device counts on both (a later re-like on the other device
+   does not clear it there — union semantics, accepted). */
+function getRemovedIds(){
+  var a = getJSON("lm_removed", []);
+  return Array.isArray(a) ? a.filter(function(x){ return typeof x === "string" && !!x; }) : [];
+}
+function isRemovedId(id){ return !!id && getRemovedIds().indexOf(id) >= 0; }
+function addRemovedId(id){
+  if(!id) return;
+  var a = getRemovedIds();
+  if(a.indexOf(id) < 0){ a.push(id); setJSON("lm_removed", a); }
+}
+function clearRemovedId(id){
+  if(!id) return;
+  var a = getRemovedIds();
+  var i = a.indexOf(id);
+  if(i >= 0){ a.splice(i, 1); setJSON("lm_removed", a); }
+}
+/* v2.2.156/157: conversion of imported playlists stored in a
    non-native shape. The native store shape is name -> array of
    track entries. A playlist that landed as the bridge's playlist
    dict instead (an object carrying its songs under a "tracks"
@@ -5196,27 +5313,57 @@ function savePlaylists(p){ setJSON("lm_playlists", p); }
    entry to the native array shape, mapping tracks to the exact
    entry shape the in-app add-to-playlist flow builds. Plain
    arrays (native playlists and correctly imported ones) and
-   anything unrecognized are left byte-for-byte untouched, as
-   are Liked songs and every other store. Runs once per install,
-   flagged in lm_pl_fix_156. */
+   anything unrecognized are left byte-for-byte untouched.
+   Mutates the given map in place; returns true if it changed
+   anything. Shared by the on-load repair and by applyCloudRow
+   (via mergeCloudPlaylists), so a dict shape is converted
+   wherever it lands. */
+function convertImportedPlaylistShapes(pls){
+  var changed = false;
+  if(!pls || typeof pls !== "object") return false;
+  Object.keys(pls).forEach(function(n){
+    var val = pls[n];
+    if(Array.isArray(val)) return;
+    if(val && typeof val === "object" && Array.isArray(val.tracks)){
+      pls[n] = val.tracks.map(function(t){
+        t = t || {};
+        return { videoId: t.videoId || "", title: t.title || "", channel: t.channel || "",
+          thumb: t.thumb || t.art || "", art: t.art || t.thumb || "",
+          resolveQuery: t.resolveQuery || "", fallbackQuery: t.fallbackQuery || "" };
+      }).filter(function(t){ return t.videoId && t.title; });
+      changed = true;
+    }
+  });
+  return changed;
+}
+/* v2.2.157: the repair now runs on EVERY load, not once — the
+   v2.2.156 one-time flag (lm_pl_fix_156) let a dict shape that
+   arrived by a later cloud apply stay broken forever, because
+   the flag was already spent and the repair ran before the boot
+   sync anyway. The conversion is idempotent (arrays and
+   unrecognized values are untouched), so running it every load
+   is free. It also extracts the reserved tombstone key if an
+   older build's verbatim cloud apply left one sitting in the
+   local playlists store: its ids union into lm_removed and the
+   key is removed, so it can never render as a playlist. The
+   lm_pl_fix_156 marker is still written, as provenance only —
+   nothing gates on it anymore. Liked songs and every other
+   store are not read for writing here. */
 function repairImportedPlaylists(){
   try {
-    if(localStorage.getItem("lm_pl_fix_156")) return;
     var pls = getPlaylists();
     var changed = false;
-    Object.keys(pls).forEach(function(n){
-      var val = pls[n];
-      if(Array.isArray(val)) return;
-      if(val && typeof val === "object" && Array.isArray(val.tracks)){
-        pls[n] = val.tracks.map(function(t){
-          t = t || {};
-          return { videoId: t.videoId || "", title: t.title || "", channel: t.channel || "",
-            thumb: t.thumb || t.art || "", art: t.art || t.thumb || "",
-            resolveQuery: t.resolveQuery || "", fallbackQuery: t.fallbackQuery || "" };
-        }).filter(function(t){ return t.videoId && t.title; });
-        changed = true;
-      }
-    });
+    if(pls && typeof pls === "object" && Array.isArray(pls[LM_REMOVED_KEY])){
+      var ids = pls[LM_REMOVED_KEY];
+      delete pls[LM_REMOVED_KEY];
+      changed = true;
+      var cur = getRemovedIds(), grown = false;
+      ids.forEach(function(id){
+        if(typeof id === "string" && id && cur.indexOf(id) < 0){ cur.push(id); grown = true; }
+      });
+      if(grown) setJSONRaw("lm_removed", cur);
+    }
+    if(convertImportedPlaylistShapes(pls)) changed = true;
     if(changed) savePlaylists(pls);
     try { localStorage.setItem("lm_pl_fix_156", "1"); } catch(e){}
   } catch(e){}
@@ -5351,8 +5498,13 @@ function isLiked(id){ return getLiked().some(function(v){ return v.videoId === i
 function toggleLike(v){
   var l = getLiked();
   var i = l.findIndex(function(x){ return x.videoId === v.videoId; });
-  if(i >= 0){ l.splice(i, 1); say("Removed from Liked."); }
-  else { l.unshift(v); say("Added to Liked."); }
+  /* v2.2.157: this is the app's single like/unlike choke point
+     (player heart, track menus, the v2.2.156 Remove from Liked
+     songs, and the import's own adds all flow through here), so
+     the tombstone bookkeeping lives here too: leaving Liked
+     records the id in lm_removed, (re-)liking clears it. */
+  if(i >= 0){ l.splice(i, 1); addRemovedId(v.videoId); say("Removed from Liked."); }
+  else { l.unshift(v); clearRemovedId(v.videoId); say("Added to Liked."); }
   setJSON("lm_liked", l);
   updateLikeBtn();
   if(!$("libSongs").hidden) renderLiked();
@@ -9327,7 +9479,16 @@ function importFromYouTubeMusic(){
       liked.forEach(function(t){
         var track = { videoId: t.videoId || "", title: t.title || "", channel: t.channel || "",
           thumb: t.thumb || t.art || "", art: t.art || t.thumb || "" };
-        if(track.videoId && !isLiked(track.videoId)){ toggleLike(track); imported++; }
+        /* v2.2.157: never re-add a tombstoned song — Justin
+           removed it from Liked in the app on purpose, and it
+           is still liked on YouTube itself, so without this
+           filter every resync would resurrect it. The count
+           below only ever counts songs that actually landed.
+           The typeof guard matches this section's existing
+           pattern (cf. the playlists leg below): in the real
+           page isRemovedId always exists. */
+        var tombstoned = (typeof isRemovedId === "function") && isRemovedId(track.videoId);
+        if(track.videoId && !isLiked(track.videoId) && !tombstoned){ toggleLike(track); imported++; }
       });
     }
     /* v2.2.155: playlists — the bridge returns each playlist
@@ -9410,8 +9571,9 @@ try { $("accountBtn").addEventListener("click", openAccount); } catch(e){}
 try { $("accountBackBtn").addEventListener("click", closeAccount); } catch(e){}
 
 /* ================= v1.2 init additions ================= */
-/* v2.2.156: one-time repair of non-native-shaped imported
-   playlists, before anything renders the Library. */
+/* v2.2.157: repair of non-native-shaped imported playlists —
+   runs on every load now (idempotent), before anything renders
+   the Library. */
 try { repairImportedPlaylists(); } catch(e){}
 renderRecentSearches();
 updateSleepBtn();
