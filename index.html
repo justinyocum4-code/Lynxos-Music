@@ -616,7 +616,7 @@
 <!-- v2.2.89: TV-visible toast (say() shows it on TV; phones never see it). -->
 <div id="tvToast" hidden></div>
 <div id="ytplayer" aria-hidden="true"></div>
-<header class="topbar"><button class="iconbtn gold" id="tvMenuBtn" aria-label="Open menu" onclick="openTvMenu()">☰ Menu</button><span class="logo">🎵 Lynxos Music</span><small>v2.2.155</small><button class="iconbtn" id="homeSearchBtn" aria-label="Search music" style="margin-left:auto">🔍</button><button class="iconbtn gold" id="accountBtn" aria-label="Account" onclick="openAccount()"><svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 12c2.7 0 5-2.3 5-5s-2.3-5-5-5-5 2.3-5 5 2.3 5 5 5zm0 2c-3.3 0-10 1.7-10 5v3h20v-3c0-3.3-6.7-5-10-5z"/></svg></button><button class="iconbtn gold" id="topbarSettingsBtn" aria-label="Open settings">⚙️</button></header>
+<header class="topbar"><button class="iconbtn gold" id="tvMenuBtn" aria-label="Open menu" onclick="openTvMenu()">☰ Menu</button><span class="logo">🎵 Lynxos Music</span><small>v2.2.156</small><button class="iconbtn" id="homeSearchBtn" aria-label="Search music" style="margin-left:auto">🔍</button><button class="iconbtn gold" id="accountBtn" aria-label="Account" onclick="openAccount()"><svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 12c2.7 0 5-2.3 5-5s-2.3-5-5-5-5 2.3-5 5 2.3 5 5 5zm0 2c-3.3 0-10 1.7-10 5v3h20v-3c0-3.3-6.7-5-10-5z"/></svg></button><button class="iconbtn gold" id="topbarSettingsBtn" aria-label="Open settings">⚙️</button></header>
 <main>
   <section id="homeView" role="tabpanel" aria-labelledby="tab-home">
     <!-- v2.2.67: YouTube Music-style home - genre chips -->
@@ -817,7 +817,7 @@
     </div>
     <div class="card" id="settingsAboutCard" tabindex="0" aria-label="About">
       <h3>About</h3>
-      <p class="hint">Lynxos Music v2.2.155. Plays through the app's built-in player — strictly music, no interviews or talk videos — and keeps playing with the screen off. Home has your mixes and new releases from your favorite artists, Explore has genre stations, and your Library keeps songs, albums, playlists, and artists separate. Any album page has a Save album button, and every Home row has a See all button for a full vertical list. The YouTube Music button sends a song to your YouTube Music app.</p>
+      <p class="hint">Lynxos Music v2.2.156. Plays through the app's built-in player — strictly music, no interviews or talk videos — and keeps playing with the screen off. Home has your mixes and new releases from your favorite artists, Explore has genre stations, and your Library keeps songs, albums, playlists, and artists separate. Any album page has a Save album button, and every Home row has a See all button for a full vertical list. The YouTube Music button sends a song to your YouTube Music app.</p>
     </div>
   </section>
 </main>
@@ -5186,6 +5186,41 @@ function renderArtists(){
 /* ---- playlists ---- */
 function getPlaylists(){ return getJSON("lm_playlists", {}); }
 function savePlaylists(p){ setJSON("lm_playlists", p); }
+/* v2.2.156: one-time repair of imported playlists stored in a
+   non-native shape. The native store shape is name -> array of
+   track entries. A playlist that landed as the bridge's playlist
+   dict instead (an object carrying its songs under a "tracks"
+   key) renders in Recent — which reads the store defensively —
+   but the Playlists tab and the playlist-open view expect the
+   array, so it looks missing and opens empty. Convert any such
+   entry to the native array shape, mapping tracks to the exact
+   entry shape the in-app add-to-playlist flow builds. Plain
+   arrays (native playlists and correctly imported ones) and
+   anything unrecognized are left byte-for-byte untouched, as
+   are Liked songs and every other store. Runs once per install,
+   flagged in lm_pl_fix_156. */
+function repairImportedPlaylists(){
+  try {
+    if(localStorage.getItem("lm_pl_fix_156")) return;
+    var pls = getPlaylists();
+    var changed = false;
+    Object.keys(pls).forEach(function(n){
+      var val = pls[n];
+      if(Array.isArray(val)) return;
+      if(val && typeof val === "object" && Array.isArray(val.tracks)){
+        pls[n] = val.tracks.map(function(t){
+          t = t || {};
+          return { videoId: t.videoId || "", title: t.title || "", channel: t.channel || "",
+            thumb: t.thumb || t.art || "", art: t.art || t.thumb || "",
+            resolveQuery: t.resolveQuery || "", fallbackQuery: t.fallbackQuery || "" };
+        }).filter(function(t){ return t.videoId && t.title; });
+        changed = true;
+      }
+    });
+    if(changed) savePlaylists(pls);
+    try { localStorage.setItem("lm_pl_fix_156", "1"); } catch(e){}
+  } catch(e){}
+}
 function renderPlaylists(){
   var pls = getPlaylists();
   var names = Object.keys(pls);
@@ -5707,6 +5742,68 @@ function showDialog(title, bodyHTML, buttons){
   else if(firstBtn) firstBtn.focus();
 }
 function hideDialog(){ $("lmDialog").hidden = true; }
+/* ---- v2.2.156: Remove from Liked songs (player menu) ----
+   The Data API import brings liked videos — a superset of music
+   likes — so Liked songs can hold songs Justin wants gone, and
+   the player had no way to remove one. queueIsLikedList tells
+   whether the playing queue IS the Liked list: the queue's
+   natural order (state.queueNatural while a shuffle order is
+   active, the queue itself otherwise) matches the Liked store
+   song for song. A queue the user has since modified (Play
+   next / Add to queue) no longer matches and counts as another
+   source — only the store changes then, which is the safe
+   reading of "the queue is the Liked list". */
+function queueIsLikedList(){
+  var liked = getLiked();
+  if(!liked.length || !state.queue.length || liked.length !== state.queue.length) return false;
+  var q = (state.orderActive && state.queueNatural && state.queueNatural.length === state.queue.length)
+    ? state.queueNatural : state.queue;
+  for(var i = 0; i < liked.length; i++){
+    if(!q[i] || q[i].videoId !== liked[i].videoId) return false;
+  }
+  return true;
+}
+function removeFromLiked(v){
+  if(!v || !isLiked(v.videoId)) return;
+  showDialog("Remove from Liked songs",
+    "<p>Remove &quot;" + esc(v.title || "this song") + "&quot; from your Liked songs?</p>",
+    [
+      { label: "Cancel", fn: null },
+      { label: "Remove", primary: true, fn: function(){ applyRemoveFromLiked(v); } }
+    ]);
+}
+function applyRemoveFromLiked(v){
+  var qi = state.qi;
+  var playing = currentVideo();
+  var fromLikedQueue = !!(playing && playing.videoId === v.videoId && queueIsLikedList());
+  /* The removal itself is the app's ordinary unlike: toggleLike
+     splices the song out of lm_liked and writes it with setJSON,
+     which is what schedules the cloud-sync upload — the same
+     persistence path as unliking from anywhere else, no parallel
+     mechanism. It also refreshes the heart icon and, when the
+     Liked list is on screen, that list. */
+  toggleLike(v);
+  if(!fromLikedQueue) return;
+  /* The queue IS the Liked list, so the song leaves the queue
+     too, with the queue-remove handler's own mechanics (splice,
+     native removeAt at the same slot). Playback then moves to
+     the song that lands in the freed slot — the next one, or
+     the new last song when the removed one was last. */
+  state.queue.splice(qi, 1);
+  if(state.queueNatural){
+    var ni = state.queueNatural.findIndex(function(x){ return x.videoId === v.videoId; });
+    if(ni >= 0) state.queueNatural.splice(ni, 1);
+  }
+  if(NATIVE_AUDIO){ try { LynxosPlayer.removeAt(qi); } catch(e){} }
+  if(!state.queue.length){
+    state.qi = 0;
+    renderQueue();
+    say("Removed from Liked songs. The queue is empty now.");
+    return;
+  }
+  renderQueue();
+  playQueueIndex(Math.min(qi, state.queue.length - 1), undefined, true);
+}
 /* ---- v2.2.0: player overflow menu (YouTube Music style) ---- */
 function fpMenuItems(){
   var v = state.queue[state.qi];
@@ -5721,6 +5818,12 @@ function fpMenuItems(){
     say("Added to queue: " + v.title);
   }});
   items.push({ label: "Add to playlist", fn: function(){ quickAddToPlaylist(v); }});
+  /* v2.2.156: offered only while the current song is in Liked
+     songs (same conditional pattern as "Go to album" below) —
+     see removeFromLiked. */
+  if(isLiked(v.videoId)){
+    items.push({ label: "Remove from Liked songs", fn: function(){ removeFromLiked(v); } });
+  }
   items.push({ label: "Go to artist", fn: function(){ openArtistPage(v.channel || v.artist || ""); }});
   if(v.album || v.albumName){
     items.push({ label: "Go to album", fn: function(){
@@ -9243,8 +9346,13 @@ function importFromYouTubeMusic(){
         pls.forEach(function(p){
           if(!p || !p.title) return;
           var tracks = (p.tracks || []).map(function(t){
+            /* v2.2.156: store the exact entry shape the in-app
+               add-to-playlist flow builds (quickAddToPlaylist),
+               so an imported playlist is indistinguishable from
+               a native one in the store. */
             return { videoId: t.videoId || "", title: t.title || "", channel: t.channel || "",
-              thumb: t.thumb || t.art || "", art: t.art || t.thumb || "" };
+              thumb: t.thumb || t.art || "", art: t.art || t.thumb || "",
+              resolveQuery: t.resolveQuery || "", fallbackQuery: t.fallbackQuery || "" };
           }).filter(function(t){ return t.videoId && t.title; });
           store[p.title] = tracks;
           plCount++; plSongs += tracks.length;
@@ -9274,6 +9382,20 @@ function importFromYouTubeMusic(){
       if(status) status.innerHTML = "<p style='color:#8f8'>Imported " + imported + " liked songs and " + plCount + " playlists (" + plSongs + " songs).</p>";
       say("Imported " + imported + " liked songs and " + plCount + " playlists from YouTube Music.");
     }
+    /* v2.2.156: make the import durable against the cloud-sync
+       conflict rule (newest updated_at wins, whole library). The
+       debounced upload alone leaves a window where a sync that
+       resolves late — its fetch queued behind this import's
+       blocking bridge calls, or a sign-in completing afterwards —
+       can apply a pre-import cloud row over the just-imported
+       library, erasing the new playlists while the older cloud
+       copies of everything else make the loss invisible. Stamp
+       the local library as newest and push it to the cloud right
+       now, so the imported state is the sync truth from this
+       moment on. Quiet and fully guarded: signed out or busy
+       syncs simply no-op, exactly as the debounced path would. */
+    try { if(typeof setLocalLibTs === "function") setLocalLibTs(new Date().toISOString()); } catch(e){}
+    try { if(typeof cloudUploadNow === "function") cloudUploadNow(true); } catch(e){}
     renderHome();
   } catch(e){
     /* Same honesty rule as importErrText — a page-side failure
@@ -9288,6 +9410,9 @@ try { $("accountBtn").addEventListener("click", openAccount); } catch(e){}
 try { $("accountBackBtn").addEventListener("click", closeAccount); } catch(e){}
 
 /* ================= v1.2 init additions ================= */
+/* v2.2.156: one-time repair of non-native-shaped imported
+   playlists, before anything renders the Library. */
+try { repairImportedPlaylists(); } catch(e){}
 renderRecentSearches();
 updateSleepBtn();
 renderHome();
